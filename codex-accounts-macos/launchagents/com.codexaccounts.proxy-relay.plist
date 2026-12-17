@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.codexaccounts.proxy-relay</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON__</string>
+    <string>__ACCOUNTS_DIR__/proxy-relay.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__ACCOUNTS_DIR__</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/codex-accounts/proxy-relay.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/codex-accounts/proxy-relay.err.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>PATH</key>
+    <string>__SERVICE_PATH__</string>
+    <key>CODEX_ACCOUNTS_DIR</key>
+    <string>__ACCOUNTS_DIR__</string>
+    <key>RELAY_PORT</key>
+    <string>17890</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+  </dict>
+</dict>
+</plist>

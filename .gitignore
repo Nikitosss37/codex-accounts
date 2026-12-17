@@ -29,3 +29,18 @@ codex-accounts/webshare-proxies.txt
 *.pid
 codex-accounts/*probe*
 codex-accounts/signup_*.txt
+
+# macOS: личные данные и локальные сборки (seed в репозиторий не входит)
+codex-accounts-macos/seed/
+codex-accounts-macos/accounts.txt
+codex-accounts-macos/proxy.json
+codex-accounts-macos/proxies.json
+codex-accounts-macos/5sim.json
+codex-accounts-macos/gmail.json
+codex-accounts-macos/bin/
+codex-accounts-macos/*.log
+codex-accounts-macos/sms-code*.txt
+codex-accounts-macos/login-*.out.txt
+codex-accounts-macos/gui-src/target/
+!codex-accounts-macos/gui-src/assets/icon.png
+!codex-accounts-macos/gui-src/assets/icon-256.png
