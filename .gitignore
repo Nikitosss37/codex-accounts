@@ -44,3 +44,4 @@ codex-accounts-macos/login-*.out.txt
 codex-accounts-macos/gui-src/target/
 !codex-accounts-macos/gui-src/assets/icon.png
 !codex-accounts-macos/gui-src/assets/icon-256.png
+!codex-accounts/codex-probe.mjs

@@ -32,7 +32,9 @@ import hashlib
 import json
 import logging
 import os
+import math
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -86,6 +88,7 @@ DEFAULTS = {
     "validation_timeout_sec": 12,
     "poll_interval_sec": 8, "invalid_token_cooldown_sec": 600,
     "error_cooldown_sec": 120, "provision_timeout_sec": 180,
+    "warmup_hours": 48,
 }
 
 _LOG_FD = None
@@ -300,6 +303,10 @@ def _validate_config(cfg):
             bad(key)
     if float(cfg["poll_interval_sec"]) <= 0:
         bad("poll_interval_sec")
+    warmup = cfg.get("warmup_hours")
+    if (isinstance(warmup, bool) or not isinstance(warmup, (int, float))
+            or not math.isfinite(warmup) or warmup <= 0):
+        bad("warmup_hours")
     return cfg
 
 
@@ -373,6 +380,89 @@ def proxy_hostport(proxy_or_url):
     return None
 
 
+LOCALE_BY_COUNTRY = {
+    "FR": "fr_FR.UTF-8",
+    "DE": "de_DE.UTF-8",
+    "NL": "nl_NL.UTF-8",
+    "CA": "en_CA.UTF-8",
+    "US": "en_US.UTF-8",
+    "GB": "en_GB.UTF-8",
+    "AT": "de_AT.UTF-8",
+    "BE": "fr_BE.UTF-8",
+    "CH": "de_CH.UTF-8",
+    "IT": "it_IT.UTF-8",
+    "ES": "es_ES.UTF-8",
+}
+
+
+def locale_for_country(country):
+    code = str(country or "").strip().upper()
+    return LOCALE_BY_COUNTRY.get(code, "en_US.UTF-8")
+
+
+def detect_proxy_geo(proxy_url, timeout=8.0):
+    """Определяет TZ/локаль по IP прокси через ipinfo; ошибки -> Etc/UTC + en_US."""
+    timezone, country = "Etc/UTC", ""
+    parsed = parse_proxy_url(proxy_url) if proxy_url else None
+    host = parsed["host"] if parsed else None
+    if host:
+        try:
+            url = "https://ipinfo.io/" + quote(host, safe=".:-") + "/json"
+            req = urllib.request.Request(url, headers={"Accept": "application/json",
+                                                       "User-Agent": "codex-vm-sync/1"})
+            with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            if isinstance(data, dict):
+                tz = data.get("timezone")
+                if isinstance(tz, str) and re.fullmatch(r"[A-Za-z0-9_+/-]+", tz.strip()):
+                    timezone = tz.strip()
+                if isinstance(data.get("country"), str):
+                    country = data["country"].strip().upper()
+        except Exception:
+            pass
+    return {"timezone": timezone, "locale": locale_for_country(country), "country": country}
+
+
+def parse_env_file(text):
+    """Разбирает простой KEY=VALUE env-файл в dict (без shell-интерпретации)."""
+    out = {}
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key.strip()):
+            out[key.strip()] = value.strip()
+    return out
+
+
+def build_router_env(proxy_url, timezone, locale):
+    """Собирает содержимое /opt/codex-accounts/router.env для одной VM."""
+    tz = str(timezone or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_+/-]+", tz):
+        tz = "Etc/UTC"
+    loc = str(locale or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.@-]+", loc):
+        loc = "en_US.UTF-8"
+    proxy = str(proxy_url or "").strip()
+    for value in (proxy, tz, loc):
+        if any(ch in value for ch in "\r\n\x00"):
+            raise RuntimeError("invalid router.env value")
+    return (
+        "CODEX_MULTI_AUTH_DIR=/opt/codex-accounts/data\n"
+        "CODEX_MULTI_AUTH_APP_BIND_DIR=/opt/codex-accounts/state\n"
+        "CODEX_MULTI_AUTH_MODEL_CAPACITY_RETRY_MS=1800000\n"
+        f"HTTP_PROXY={proxy}\n"
+        f"HTTPS_PROXY={proxy}\n"
+        "NO_PROXY=localhost,127.0.0.1,::1\n"
+        "no_proxy=localhost,127.0.0.1,::1\n"
+        "NODE_USE_ENV_PROXY=1\n"
+        "CODEX_AUTH_RETRY_ALL_MAX_RETRIES=8\n"
+        f"LANG={loc}\n"
+        f"TZ={tz}\n"
+    )
+
+
 def load_proxy_candidates(path):
     """Читает proxies_file -> список {'url', 'hostport'} (креды только внутри url)."""
     data = load_json(path, default=[])
@@ -427,6 +517,61 @@ def find_proxy_binding(data, email):
     return None, None, None
 
 
+def load_blocked_proxy_rules():
+    """Необязательный локальный список запрещённых прокси (hosts/hostports)."""
+    env = os.environ.get("CODEX_BLOCKED_PROXIES_FILE")
+    home = Path(os.environ.get("HOME") or str(Path.home()))
+    path = Path(env).expanduser() if isinstance(env, str) and env.strip() else home / ".config/codex-accounts/blocked-proxies.json"
+    hosts, hostports = set(), set()
+    try:
+        data = load_json(path, default=None)
+    except Exception:
+        return hosts, hostports
+    def add_item(item):
+        if not isinstance(item, str) or not item.strip():
+            return
+        text = item.strip().lower()
+        if "://" in text:
+            try:
+                parts = urlsplit(text)
+            except Exception:
+                return
+            host = (parts.hostname or "").lower()
+            if not host:
+                return
+            try:
+                port = parts.port
+            except Exception:
+                port = None
+            if port:
+                hostports.add(f"{host}:{int(port)}")
+            else:
+                hosts.add(host)
+        elif ":" in text and text.rsplit(":", 1)[1].isdigit():
+            host, port = text.rsplit(":", 1)
+            if host:
+                hostports.add(f"{host}:{int(port)}")
+        elif text:
+            hosts.add(text)
+    if isinstance(data, list):
+        for item in data: add_item(item)
+    elif isinstance(data, dict):
+        for key in ("hosts", "hostports", "blocked"):
+            val = data.get(key)
+            if isinstance(val, list):
+                for item in val: add_item(item)
+    return hosts, hostports
+
+
+def is_proxy_blocked_by_rules(proxy_or_url, rules):
+    hosts, hostports = rules
+    hp = proxy_hostport(proxy_or_url)
+    if not hp:
+        return False
+    host = hp.rsplit(":", 1)[0]
+    return hp in hostports or host in hosts
+
+
 def ensure_account_proxy(cfg, email, dry_run=False):
     """Возвращает привязку прокси для email; при отсутствии закрепляет свободный."""
     path = Path(cfg["account_proxies"]).expanduser()
@@ -436,12 +581,16 @@ def ensure_account_proxy(cfg, email, dry_run=False):
         raise RuntimeError("cannot read account-proxies")
     if not isinstance(data, dict):
         data = {}
+    blocked_rules = load_blocked_proxy_rules()
     key, url, parsed = find_proxy_binding(data, email)
     if key and url:
         if parsed is None:
             raise RuntimeError("invalid existing proxy binding")
+        if is_proxy_blocked_by_rules(url, blocked_rules):
+            raise RuntimeError("blocked_proxy_binding")
         return {"key": key, "url": url, "hostport": proxy_hostport(parsed), "new": False}
-    candidates = load_proxy_candidates(cfg["proxies_file"])
+    candidates = [c for c in load_proxy_candidates(cfg["proxies_file"])
+                  if not is_proxy_blocked_by_rules(c["url"], blocked_rules)]
 
     def pick_free(current):
         occupied = set()
@@ -471,6 +620,8 @@ def ensure_account_proxy(cfg, email, dry_run=False):
     if key and url:
         if parsed is None:
             raise RuntimeError("invalid existing proxy binding")
+        if is_proxy_blocked_by_rules(url, blocked_rules):
+            raise RuntimeError("blocked_proxy_binding")
         return {"key": key, "url": url, "hostport": proxy_hostport(parsed), "new": False}
     chosen = pick_free(data)
     if not chosen:
@@ -484,11 +635,26 @@ def ensure_account_proxy(cfg, email, dry_run=False):
     return {"key": key or email, "url": chosen["url"], "hostport": chosen["hostport"], "new": True}
 
 
-def validate_token(cfg, account, proxy_url):
-    """GET /backend-api/me через прокси -> ('valid'|'invalid'|'error', detail)."""
+def _find_node_binary():
+    node = shutil.which("node")
+    if node:
+        return node
+    candidate = Path.home() / ".local/node/bin/node"
+    if candidate.is_file() and os.access(str(candidate), os.X_OK):
+        return str(candidate)
+    return None
+
+
+def _probe_script_path():
+    env = os.environ.get("CODEX_PROBE_SCRIPT")
+    if isinstance(env, str) and env.strip():
+        return Path(env).expanduser()
+    return Path(__file__).resolve().parent / "codex-probe.mjs"
+
+
+def _validate_token_urllib(cfg, account, proxy_url):
+    """Старый urllib-пробник; используется только если node/helper недоступны."""
     token = account.get("accessToken")
-    if not isinstance(token, str) or not token.strip():
-        return "error", "missing_token"
     headers = {"Authorization": f"Bearer {token}", "User-Agent": "Codex/26.1209.41427",
                "Accept": "application/json"}
     account_id = account.get("accountId")
@@ -505,6 +671,74 @@ def validate_token(cfg, account, proxy_url):
         return ("invalid", f"HTTP {code}") if code in (401, 403) else ("error", f"HTTP {code}")
     except Exception as e:
         return "error", type(e).__name__
+
+
+def validate_token(cfg, account, proxy_url):
+    """GET /backend-api/me через прокси -> ('valid'|'invalid'|'error', detail)."""
+    token = account.get("accessToken")
+    if not isinstance(token, str) or not token.strip():
+        return "error", "missing_token"
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": "Codex/26.1209.41427",
+               "Accept": "application/json"}
+    account_id = account.get("accountId")
+    if account_id not in (None, ""):
+        headers["ChatGPT-Account-ID"] = str(account_id)
+    node = _find_node_binary()
+    helper = _probe_script_path()
+    if not node or not helper.is_file():
+        return _validate_token_urllib(cfg, account, proxy_url)
+    timeout_sec = float(cfg.get("validation_timeout_sec", 12))
+    payload = {
+        "url": "https://chatgpt.com/backend-api/me",
+        "headers": headers,
+        "proxy": proxy_url,
+        "timeout_ms": int(timeout_sec * 1000),
+    }
+    env = os.environ.copy()
+    env["NODE_NO_WARNINGS"] = "1"
+    try:
+        res = subprocess.run([node, str(helper)], input=json.dumps(payload),
+                             capture_output=True, text=True,
+                             timeout=max(5.0, timeout_sec + 5.0), env=env)
+    except subprocess.TimeoutExpired:
+        return "error", "probe_timeout"
+    except (FileNotFoundError, PermissionError):
+        return _validate_token_urllib(cfg, account, proxy_url)
+    except Exception as e:
+        return "error", type(e).__name__
+    lines = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return "error", "probe_no_output"
+    try:
+        parsed = json.loads(lines[-1])
+    except Exception:
+        return "error", "probe_bad_json"
+    if not isinstance(parsed, dict):
+        return "error", "probe_bad_json"
+    try:
+        code = int(parsed.get("status") or 0)
+    except (TypeError, ValueError):
+        code = 0
+    if 200 <= code < 300:
+        return "valid", ""
+    if code in (401, 403):
+        return "invalid", f"HTTP {code}"
+    err = parsed.get("error")
+    if code:
+        detail = f"HTTP {code}"
+    elif isinstance(err, str) and err.strip():
+        detail = scrub_secrets(err.strip(), extras=(token, proxy_url or ""))[:80]
+    else:
+        detail = "probe_error"
+    return "error", detail
+
+
+def invalid_token_backoff_sec(cfg, attempts):
+    """Экспоненциальная пауза для невалидного токена: base*2^(n-1), максимум 24ч."""
+    base = float(cfg.get("invalid_token_cooldown_sec", 600))
+    n = max(1, int(attempts or 0))
+    delay = base * (2 ** min(n - 1, 40))
+    return min(86400.0, delay)
 
 
 def pool_accounts(pool):
@@ -891,6 +1125,11 @@ set -euo pipefail
 OLD_ID="$(cat /etc/machine-id 2>/dev/null || true)"
 systemctl stop codex-router.service codex-router-lan.service >/dev/null 2>&1 || true
 hostnamectl set-hostname @@HOSTNAME@@ >/dev/null
+if command -v timedatectl >/dev/null 2>&1; then timedatectl set-timezone @@TIMEZONE@@ >/dev/null 2>&1 || true; fi
+if [ -e /usr/share/zoneinfo/@@TIMEZONE@@ ]; then ln -sf /usr/share/zoneinfo/@@TIMEZONE@@ /etc/localtime; printf '%s\\n' @@TIMEZONE@@ > /etc/timezone; fi
+if command -v locale-gen >/dev/null 2>&1; then locale-gen @@LOCALE@@ >/dev/null 2>&1 || true; fi
+printf 'LANG=@@LOCALE@@\\nLC_ALL=\\n' > /etc/default/locale
+if command -v localectl >/dev/null 2>&1; then localectl set-locale LANG=@@LOCALE@@ >/dev/null 2>&1 || true; fi
 rm -f /etc/machine-id /var/lib/dbus/machine-id
 systemd-machine-id-setup >/dev/null
 mkdir -p /var/lib/dbus
@@ -915,10 +1154,25 @@ base64 -d > "$D/quota-cache.json" <<'B64_QUOTA'
 B64_QUOTA
 chown codex:codex "$D/openai-codex-accounts.json" "$D/account-proxies.json" "$D/quota-cache.json"
 chmod 600 "$D/openai-codex-accounts.json" "$D/account-proxies.json" "$D/quota-cache.json"
+rm -f /opt/codex-accounts/router.env /home/codex/codex-router.env
+base64 -d > /opt/codex-accounts/router.env <<'B64_ROUTER_ENV'
+@@ROUTER_ENV_B64@@
+B64_ROUTER_ENV
+chown root:root /opt/codex-accounts/router.env
+chmod 600 /opt/codex-accounts/router.env
 rm -f /opt/codex-accounts/state/router-status.json
 mkdir -p /opt/codex-accounts/logs
 find /opt/codex-accounts/logs -mindepth 1 -delete 2>/dev/null || true
 rm -f /home/codex/vm-data.tar.gz /home/codex/codex-multi-auth.tar.gz /home/codex/identity.txt /home/codex/router-state.json /home/codex/vm_provision.sh /home/codex/router-lan-relay.py /home/codex/codex-router.env
+rm -f /var/lib/systemd/random-seed
+rm -rf /home/codex/.cache
+find /tmp -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+find /var/tmp -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+find /var/log -type f -name '*.gz' -delete 2>/dev/null || true
+find /var/log -type f -regextype posix-extended -regex '.*\\.[0-9]+' -delete 2>/dev/null || true
+find /var/log -type f -exec truncate -s 0 -- {} + 2>/dev/null || true
+journalctl --rotate >/dev/null 2>&1 || true
+journalctl --vacuum-time=1s >/dev/null 2>&1 || true
 systemctl enable codex-router.service codex-router-lan.service >/dev/null
 for s in unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer fwupd.service fwupd-refresh.timer multipathd.service multipathd.socket motd-news.timer; do systemctl disable --now "$s" >/dev/null 2>&1 || true; done
 HOSTKEYS="$(find /etc/ssh -maxdepth 1 -name 'ssh_host_*_key' 2>/dev/null | wc -l)"
@@ -934,16 +1188,32 @@ def _b64_json(obj):
     return base64.b64encode((json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")).decode("ascii")
 
 
-def run_vm_provision(cli, index, payloads):
+def _b64_text(text):
+    return base64.b64encode(str(text).encode("utf-8")).decode("ascii")
+
+
+def run_vm_provision(cli, index, payloads, proxy_url=None, timezone=None, locale=None):
     """Передаёт данные и скрипт через stdin (без временных файлов в госте),
     запускает провижининг и reboot; возвращает boot_id до перезагрузки."""
     rc, out, _ = exec_remote(cli, "cat /proc/sys/kernel/random/boot_id", 10)
     old_boot_id = out.strip() if rc == 0 else ""
+    if timezone is None or locale is None:
+        geo = detect_proxy_geo(proxy_url)
+        timezone = timezone if timezone is not None else geo["timezone"]
+        locale = locale if locale is not None else geo["locale"]
+    if not isinstance(timezone, str) or not re.fullmatch(r"[A-Za-z0-9_+/-]+", timezone):
+        timezone = "Etc/UTC"
+    if not isinstance(locale, str) or not re.fullmatch(r"[A-Za-z0-9_.@-]+", locale):
+        locale = "en_US.UTF-8"
+    router_env = build_router_env(proxy_url or "", timezone, locale)
     script = (VM_PROVISION_SH
               .replace("@@HOSTNAME@@", f"codex-acc{index}")
+              .replace("@@TIMEZONE@@", timezone)
+              .replace("@@LOCALE@@", locale)
               .replace("@@ACCT_B64@@", _b64_json(payloads["openai-codex-accounts.json"]))
               .replace("@@PROXY_B64@@", _b64_json(payloads["account-proxies.json"]))
-              .replace("@@QUOTA_B64@@", _b64_json(payloads["quota-cache.json"])))
+              .replace("@@QUOTA_B64@@", _b64_json(payloads["quota-cache.json"]))
+              .replace("@@ROUTER_ENV_B64@@", _b64_text(router_env)))
     stdin, stdout, stderr = cli.exec_command("sudo bash -s", timeout=60)
     chan = stdout.channel
     try:
@@ -962,8 +1232,8 @@ def run_vm_provision(cli, index, payloads):
     return old_boot_id
 
 
-def verify_vm(cli, cfg, index, email):
-    """Проверяет hostname, machine-id, службы, router-status, данные и TCP порта."""
+def verify_vm(cli, cfg, index, email, proxy_url=None):
+    """Проверяет hostname, machine-id, router.env, службы, router-status, данные и TCP порта."""
     vm, lower = cfg["vm"], email.strip().lower()
     rc, out, _ = exec_remote(cli, "hostname", 10)
     if rc != 0 or out.strip() != f"codex-acc{index}":
@@ -974,6 +1244,22 @@ def verify_vm(cli, cfg, index, email):
     forbidden = norm(cfg.get("forbidden_machine_id"))
     if rc != 0 or not re.fullmatch(r"[0-9a-f]{32}", mid) or (forbidden and norm(mid) == forbidden):
         raise RuntimeError("verify machine-id failed")
+    rc, out, _ = exec_remote(cli, "sudo stat -c '%a %u %g' /opt/codex-accounts/router.env 2>/dev/null", 10)
+    parts = out.split()
+    if (rc != 0 or len(parts) < 3 or parts[0].lstrip("0") != "600"
+            or parts[1] != "0" or parts[2] != "0"):
+        raise RuntimeError("verify router.env missing or permissions invalid")
+    rc, out, _ = exec_remote(cli, "sudo cat /opt/codex-accounts/router.env 2>/dev/null", 10)
+    if rc != 0:
+        raise RuntimeError("verify router.env unreadable")
+    env_map = parse_env_file(out)
+    expected_hp = proxy_hostport(proxy_url) if proxy_url else None
+    if proxy_url is not None and not expected_hp:
+        raise RuntimeError("verify router.env expected proxy invalid")
+    http_hp = proxy_hostport(env_map.get("HTTP_PROXY"))
+    https_hp = proxy_hostport(env_map.get("HTTPS_PROXY"))
+    if not http_hp or not https_hp or http_hp != https_hp or (expected_hp and http_hp != expected_hp):
+        raise RuntimeError("verify router.env proxy mismatch")
     svc_deadline, svc_ok, svc_lines = time.time() + 25, False, []
     while True:
         if _STOP:
@@ -1087,8 +1373,10 @@ def update_gateway(cfg, email, index, vm_name):
             raise RuntimeError("gateway backend host/port mismatch for existing email")
     else:
         slug = re.sub(r"[^a-z0-9]+", "", email.split("@")[0].split("+")[0].lower())[:12] or "acct"
+        warmup_hours = float(cfg.get("warmup_hours", 48))
         backends.append({"name": f"acc{index}-{slug}", "email": email,
-                         "host": expected_host, "port": expected_port})
+                         "host": expected_host, "port": expected_port,
+                         "warmup_until": int((time.time() + warmup_hours * 3600) * 1000)})
         backends.sort(key=lambda b: int(b.get("port") or 0) if isinstance(b, dict) else 0)
         gateway["backends"] = backends
         atomic_write_json(path, gateway, 0o600)
@@ -1144,11 +1432,15 @@ def _process_candidate(cfg, cand, state, pool, gateway, proxy_data, quota_cache,
     if not isinstance(entry, dict):
         entry = {}
         state["accounts"][lower] = entry
+    if entry.get("token_sha256") != sha:
+        entry["invalid_attempts"] = 0
     cooldown = float(cfg["error_cooldown_sec"])
 
     def set_error(msg, extras=()):
         clean = scrub_secrets(msg, extras)[:200]
         log(f"error {email}: {clean}")
+        if entry.get("token_sha256") != sha:
+            entry["invalid_attempts"] = 0
         entry.update({"status": "error", "token_sha256": sha,
                       "next_retry_at": time.time() + cooldown,
                       "updated_at": time.time(), "error": clean})
@@ -1184,7 +1476,8 @@ def _process_candidate(cfg, cand, state, pool, gateway, proxy_data, quota_cache,
             set_error(str(e), extras=(account.get("accessToken") or "",))
             return
         entry.update({"status": "ready", "gateway_ready": True, "token_sha256": sha,
-                      "next_retry_at": 0, "updated_at": time.time(), "error": None})
+                      "next_retry_at": 0, "updated_at": time.time(), "error": None,
+                      "invalid_attempts": 0})
         save_state(cfg, state)
         log(f"configured existing {vm_name} for {email} (router port {int(cfg['vm']['router_port_base']) + ready_idx})")
         return
@@ -1198,16 +1491,27 @@ def _process_candidate(cfg, cand, state, pool, gateway, proxy_data, quota_cache,
     if cfg.get("validate_account_token", True):
         status, detail = validate_token(cfg, account, binding["url"])
         if status == "invalid":
-            nra = time.time() + float(cfg.get("invalid_token_cooldown_sec", 600))
+            prev_attempts = entry.get("invalid_attempts", 0)
+            if isinstance(prev_attempts, bool):
+                prev_attempts = 0
+            try:
+                prev_attempts = max(0, int(prev_attempts))
+            except (TypeError, ValueError):
+                prev_attempts = 0
+            attempts = prev_attempts + 1
+            nra = time.time() + invalid_token_backoff_sec(cfg, attempts)
             log(f"invalid token for {email} ({detail})")
             entry.update({"status": "invalid_token", "token_sha256": sha,
-                          "next_retry_at": nra, "updated_at": time.time(),
-                          "error": detail or "invalid_token"})
+                          "invalid_attempts": attempts, "next_retry_at": nra,
+                          "updated_at": time.time(), "error": detail or "invalid_token"})
             save_state(cfg, state)
             return
+        if status == "valid":
+            entry["invalid_attempts"] = 0
         if status != "valid":
             set_error(f"token validation failed: {detail}", extras=(binding.get("url") or "",))
             return
+    geo = detect_proxy_geo(binding["url"])
     try:
         idx = None
         prev_idx = entry.get("index")
@@ -1222,19 +1526,20 @@ def _process_candidate(cfg, cand, state, pool, gateway, proxy_data, quota_cache,
         rport, sport = int(cfg["vm"]["router_port_base"]) + idx, int(cfg["vm"]["ssh_port_base"]) + idx
         entry.update({"index": idx, "name": vm_name, "status": "provisioning", "vm_ready": False,
                       "gateway_ready": False, "token_sha256": sha, "next_retry_at": 0,
-                      "updated_at": time.time(), "error": None})
+                      "updated_at": time.time(), "error": None, "invalid_attempts": 0})
         save_state(cfg, state)
         cli = new_cli = None
         try:
             ensure_vm_on_windows(cfg, idx, vm_name)
             cli = wait_for_vm_ssh(cfg, idx)
             payloads = build_payloads(account, binding["key"], binding["url"], pool, proxy_data, quota_cache)
-            old_boot = run_vm_provision(cli, idx, payloads)
+            old_boot = run_vm_provision(cli, idx, payloads, proxy_url=binding["url"],
+                                        timezone=geo["timezone"], locale=geo["locale"])
             with suppress(Exception):
                 cli.close()
             cli = None
             new_cli = wait_for_vm_reconnect(cfg, idx, old_boot)
-            verify_vm(new_cli, cfg, idx, email)
+            verify_vm(new_cli, cfg, idx, email, proxy_url=binding["url"])
             with suppress(Exception):
                 new_cli.close()
             new_cli = None
@@ -1243,7 +1548,8 @@ def _process_candidate(cfg, cand, state, pool, gateway, proxy_data, quota_cache,
             update_gateway(cfg, email, idx, vm_name)
             log(f"provisioned {email} -> {vm_name} router port {rport}")
             entry.update({"status": "ready", "gateway_ready": True, "token_sha256": sha,
-                          "next_retry_at": 0, "updated_at": time.time(), "error": None})
+                          "next_retry_at": 0, "updated_at": time.time(), "error": None,
+                          "invalid_attempts": 0})
             save_state(cfg, state)
         except Exception as e:
             set_error(str(e), extras=(binding.get("url") or "", account.get("accessToken") or ""))
@@ -1305,7 +1611,13 @@ def run_pass(cfg, only_email=None, dry_run=False):
             clean = scrub_secrets(str(e))[:200]
             log(f"error {cand['email']}: {clean}")
             if not dry_run:
-                state["accounts"].setdefault(cand["email_lower"], {}).update({
+                err_entry = state["accounts"].setdefault(cand["email_lower"], {})
+                if not isinstance(err_entry, dict):
+                    err_entry = {}
+                    state["accounts"][cand["email_lower"]] = err_entry
+                if err_entry.get("token_sha256") != cand["token_sha256"]:
+                    err_entry["invalid_attempts"] = 0
+                err_entry.update({
                     "status": "error", "token_sha256": cand["token_sha256"],
                     "next_retry_at": time.time() + float(cfg["error_cooldown_sec"]),
                     "updated_at": time.time(), "error": clean})

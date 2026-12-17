@@ -2,8 +2,9 @@
 """Ночной сторож Codex Accounts: проверка, авторемонт и уведомления.
 
 Запускается как фоновая служба (codex-monitor.service), проверяет состояние
-раз в 60 секунд через health-check.py, сам чинит проблемы relay/router/services/
-app/storage (не чаще раза в 5 минут на проблему) и показывает desktop-уведомления
+раз в 5 минут (300 секунд) через health-check.py (локальные проверки без
+внешних API-запросов), сам чинит проблемы relay/router/services/app/storage
+(не чаще раза в 5 минут на проблему) и показывает desktop-уведомления
 только при появлении новой проблемы (повтор через 6 часов, если держится).
 """
 
@@ -23,7 +24,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 STATE_DIR = HOME / ".local/state/codex-accounts"
 STATE_FILE = STATE_DIR / "notify-state.json"
 
-CHECK_INTERVAL = 60
+CHECK_INTERVAL = 300
 REPEAT_AFTER_MS = 6 * 60 * 60 * 1000
 CLEANUP_INTERVAL_MS = 60 * 60 * 1000
 REPAIR_RETRY_MS = 5 * 60 * 1000

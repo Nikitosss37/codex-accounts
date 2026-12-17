@@ -2,13 +2,15 @@
 """Фоновый автосинк auth.json приложения Codex с пулом аккаунтов роутера.
 
 Следит, чтобы ~/.codex/auth.json совпадал с токенами аккаунта в пуле
-(openai-codex-accounts.json), проверяет токен через локальный relay и при
-401/403 переключает приложение на первый рабочий аккаунт из пула с
-наименьшим расходом квоты, после чего перезапускает приложение Codex.
+(openai-codex-accounts.json), проверяет токен через закреплённый за аккаунтом
+прокси (account-proxies.json, codex-probe.mjs; без привязки — локальный relay
+как крайний вариант) и при 401/403 переключает приложение на первый рабочий
+аккаунт из пула с наименьшим расходом квоты, после чего перезапускает
+приложение Codex.
 
 Запуск:
   python3 auth-sync.py --once   # один цикл и выход
-  python3 auth-sync.py --loop   # бесконечный цикл (default, sleep 15с)
+  python3 auth-sync.py --loop   # бесконечный цикл (default, sleep 90с)
 """
 
 import argparse
@@ -25,9 +27,21 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HOME = Path(os.environ.get("HOME") or Path.home())
 UID = os.getuid() if hasattr(os, "getuid") else 1000
+
+
+def _account_proxies_path():
+    override = os.environ.get("ACCOUNT_PROXIES_PATH")
+    if override:
+        return Path(override).expanduser()
+    multi_dir = os.environ.get("CODEX_MULTI_AUTH_DIR")
+    if multi_dir:
+        return Path(multi_dir).expanduser() / "account-proxies.json"
+    return HOME / ".codex/multi-auth/account-proxies.json"
+
 
 AUTH_PATH = Path(os.environ.get("AUTH_PATH") or (HOME / ".codex/auth.json"))
 POOL_PATH = Path(
@@ -38,6 +52,7 @@ QUOTA_PATH = Path(
     os.environ.get("QUOTA_PATH")
     or (HOME / ".codex/multi-auth/quota-cache.json")
 )
+ACCOUNT_PROXIES_PATH = _account_proxies_path()
 RELAY_URL = os.environ.get("RELAY_URL") or "http://127.0.0.1:17890"
 STATE_DIR = Path(
     os.environ.get("STATE_DIR_OVERRIDE") or (HOME / ".local/state/codex-accounts")
@@ -47,8 +62,9 @@ STATE_FILE = STATE_DIR / "auth-sync-state.json"
 
 ME_URL = "https://chatgpt.com/backend-api/me"
 USER_AGENT = "Codex/26.1209.41427"
+PROBE_HELPER = Path(__file__).resolve().parent / "codex-probe.mjs"
 PROBE_TIMEOUT = 8.0
-SLEEP_SECONDS = 15
+SLEEP_SECONDS = 90
 LOG_MAX_BYTES = 1024 * 1024
 BACKUP_KEEP = 3
 FAILURE_NOTIFY_COOLDOWN = 30 * 60
@@ -332,16 +348,145 @@ def restart_app():
 
 
 # --------------------------------------------------------------------------
-# Проверка токена
+# Прокси аккаунтов и проверка токена
 # --------------------------------------------------------------------------
 
-def probe_token(access_token, account_id, timeout=PROBE_TIMEOUT):
-    """Вернуть 'valid' (2xx), 'invalid' (401/403) или 'unknown'."""
+def sanitize_proxy_url(proxy_url):
+    """Только scheme://host[:port] для логов; учётные данные не возвращаются."""
+    text = str(proxy_url or "").strip()
+    if not text:
+        return "(без прокси)"
+    try:
+        candidate = text if "://" in text else "http://" + text
+        parts = urlsplit(candidate)
+        host = parts.hostname or ""
+        if not host:
+            return "(некорректный прокси)"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = parts.port
+        hostport = f"{host}:{port}" if port else host
+        return f"{parts.scheme or 'http'}://{hostport}"
+    except Exception:
+        return "(некорректный прокси)"
+
+
+def load_account_proxies(path=None):
+    """Прочитать привязки email -> URL прокси; служебные ключи '_' игнорируются."""
+    try:
+        raw = Path(path or ACCOUNT_PROXIES_PATH).read_text(encoding="utf-8-sig")
+        data = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    result = {}
+    for key, value in data.items():
+        if not isinstance(key, str) or key.startswith("_"):
+            continue
+        email = key.strip().lower()
+        if not email or not isinstance(value, str):
+            continue
+        proxy_url = value.strip()
+        if not proxy_url:
+            continue
+        if "://" not in proxy_url:
+            proxy_url = "http://" + proxy_url
+        result[email] = proxy_url
+    return result
+
+
+def resolve_account_proxy(email, path=None):
+    want = str(email or "").strip().lower()
+    if not want:
+        return None
+    return load_account_proxies(path).get(want)
+
+
+def _find_node_binary():
+    for candidate in (HOME / ".local/node/bin/node",):
+        try:
+            if candidate.is_file() and os.access(str(candidate), os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
+    return shutil.which("node")
+
+
+def _probe_status_from_code(code):
+    try:
+        value = int(code)
+    except (TypeError, ValueError):
+        return "unknown"
+    if 200 <= value < 300:
+        return "valid"
+    if value in (401, 403):
+        return "invalid"
+    return "unknown"
+
+
+def _probe_with_node(headers, proxy_url, timeout):
+    """Вернуть dict {ok,status,error?} или None, если helper недоступен/сломан."""
+    node = _find_node_binary()
+    helper = PROBE_HELPER
+    if not node or not helper.is_file():
+        return None
+    payload = {
+        "url": ME_URL,
+        "method": "GET",
+        "headers": headers,
+        "timeout_ms": int(max(1.0, float(timeout)) * 1000),
+    }
+    if proxy_url:
+        payload["proxy"] = proxy_url
+    env = os.environ.copy()
+    env["NODE_NO_WARNINGS"] = "1"
+    try:
+        proc = subprocess.run(
+            [node, str(helper)],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=max(1.0, float(timeout)) + 5.0,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        data = json.loads(lines[-1])
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _probe_with_urllib(headers, proxy_url, timeout):
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+    )
+    req = urllib.request.Request(ME_URL, headers=headers, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            code = getattr(resp, "status", None) or resp.getcode()
+            return _probe_status_from_code(code)
+    except urllib.error.HTTPError as exc:
+        return _probe_status_from_code(getattr(exc, "code", None))
+    except Exception:
+        return "unknown"
+
+
+def probe_token(access_token, account_id, email=None, timeout=PROBE_TIMEOUT):
+    """Вернуть 'valid' (2xx), 'invalid' (401/403) или 'unknown'.
+
+    Запрос идёт через прокси, закреплённый за email аккаунта
+    (account-proxies.json), с помощью codex-probe.mjs (Node/undici).
+    Если привязки нет — как крайний вариант используется локальный relay.
+    """
     if not access_token:
         return "invalid"
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": RELAY_URL, "https": RELAY_URL})
-    )
     headers = {
         "Authorization": f"Bearer {access_token}",
         "User-Agent": USER_AGENT,
@@ -349,21 +494,31 @@ def probe_token(access_token, account_id, timeout=PROBE_TIMEOUT):
     }
     if account_id:
         headers["ChatGPT-Account-ID"] = str(account_id)
-    req = urllib.request.Request(ME_URL, headers=headers, method="GET")
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            code = getattr(resp, "status", None) or resp.getcode()
-            if 200 <= int(code) < 300:
-                return "valid"
+
+    account_proxy = resolve_account_proxy(email)
+    if account_proxy:
+        proxy_url = account_proxy
+    else:
+        email_key = str(email or "").strip().lower() or "-"
+        log_throttled(
+            f"proxy_missing:{email_key}",
+            f"для {mask_email(email)} нет привязки прокси — использую relay как крайний вариант",
+        )
+        proxy_url = RELAY_URL
+
+    result = _probe_with_node(headers, proxy_url, timeout)
+    if result is not None:
+        status_code = result.get("status")
+        if not status_code:
             return "unknown"
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            return "invalid"
-        if 500 <= exc.code < 600:
-            return "unknown"
-        return "unknown"
-    except Exception:
-        return "unknown"
+        return _probe_status_from_code(status_code)
+
+    log_throttled(
+        "probe_helper_unavailable",
+        "codex-probe.mjs или node недоступен — проверяю токен через urllib "
+        f"({sanitize_proxy_url(proxy_url)})",
+    )
+    return _probe_with_urllib(headers, proxy_url, timeout)
 
 
 # --------------------------------------------------------------------------
@@ -569,7 +724,11 @@ def _create_auth_from_pool(pool):
     candidates = select_candidates(pool, {}, quota)
     chosen = None
     for acc in candidates:
-        result = probe_token(acc.get("accessToken"), acc.get("accountId"))
+        result = probe_token(
+            acc.get("accessToken"),
+            acc.get("accountId"),
+            email=acc.get("email"),
+        )
         if result == "valid":
             chosen = acc
             break
@@ -672,7 +831,7 @@ def run_cycle():
         log(f"в auth.json нет access_token ({mask_email(current_email)})")
         return True
 
-    status = probe_token(access_token, account_id)
+    status = probe_token(access_token, account_id, email=current_email)
 
     if status == "valid":
         if not synced_from_pool and state.get("last_status") not in ("ok", ""):
@@ -708,7 +867,11 @@ def run_cycle():
     candidates = select_candidates(pool, auth, quota)
     chosen = None
     for acc in candidates:
-        result = probe_token(acc.get("accessToken"), acc.get("accountId"))
+        result = probe_token(
+            acc.get("accessToken"),
+            acc.get("accountId"),
+            email=acc.get("email"),
+        )
         if result == "valid":
             chosen = acc
             break

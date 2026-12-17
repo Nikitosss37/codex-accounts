@@ -17,8 +17,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 HOME = Path(os.environ.get("HOME") or Path.home())
@@ -353,58 +351,23 @@ def check_relay(systemd_ok=None):
 
 
 def check_internet():
-    proxy = f"http://{RELAY_HOST}:{RELAY_PORT}"
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-    )
-    req = urllib.request.Request(
-        "https://chatgpt.com/backend-api/codex/models",
-        headers={"User-Agent": "codex-health-check/1.0"},
-        method="GET",
-    )
-    try:
-        resp = opener.open(req, timeout=8)
-        code = resp.getcode()
-        try:
-            resp.read(256)
-        except Exception:
-            pass
-        try:
-            resp.close()
-        except Exception:
-            pass
+    """Консервативная локальная проверка: только TCP до relay, без запросов к OpenAI."""
+    tcp_ok = _tcp_open(RELAY_HOST, RELAY_PORT, timeout=2.0)
+    if tcp_ok:
         return {
             "id": "internet",
             "title": "Интернет",
             "ok": True,
             "level": "ok",
-            "detail": f"HTTP {code}, связь через прокси есть",
+            "detail": f"локальный прокси отвечает по порту {RELAY_PORT} (без внешних запросов)",
         }
-    except urllib.error.HTTPError as exc:
-        code = getattr(exc, "code", "?")
-        try:
-            exc.close()
-        except Exception:
-            pass
-        return {
-            "id": "internet",
-            "title": "Интернет",
-            "ok": True,
-            "level": "ok",
-            "detail": f"HTTP {code}, связь через прокси есть",
-        }
-    except Exception as exc:
-        reason = getattr(exc, "reason", exc)
-        reason_txt = _short(reason, 120) or type(exc).__name__
-        if "timed out" in reason_txt.lower() or "timeout" in reason_txt.lower():
-            reason_txt = "таймаут 8 с"
-        return {
-            "id": "internet",
-            "title": "Интернет",
-            "ok": False,
-            "level": "fail",
-            "detail": f"нет связи через прокси: {reason_txt}",
-        }
+    return {
+        "id": "internet",
+        "title": "Интернет",
+        "ok": False,
+        "level": "fail",
+        "detail": f"локальный прокси не отвечает по порту {RELAY_PORT}",
+    }
 
 
 def check_router():
@@ -772,7 +735,9 @@ def check_limits(now_ms=None):
             updated_at_ms = now_ms
 
     age_min = round(max(0.0, (now_ms - updated_at_ms) / 60000.0), 1)
-    stale = age_min > 30
+    # Автообновление лимитов в GUI раз в 30 минут: запас до 90 минут,
+    # чтобы не показывать «устарели» на границе обычного цикла.
+    stale = age_min > 90
     all_exhausted = bool(accounts > 0 and all(exhausted_flags))
 
     detail = f"обновлено {int(round(age_min))} мин назад, аккаунтов: {accounts}"

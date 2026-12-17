@@ -109,6 +109,10 @@ function loadConfig() {
       email: typeof b.email === 'string' ? b.email : '',
       host,
       port,
+      warmupUntil:
+        typeof b.warmup_until === 'number' && Number.isFinite(b.warmup_until)
+          ? b.warmup_until
+          : null,
       up: false,
       _kind: 'backend',
     };
@@ -198,7 +202,6 @@ async function ensureApiKey() {
 // ---------------------------------------------------------------------------
 // Backend state / probing
 // ---------------------------------------------------------------------------
-let rrPointer = 0;
 let stopping = false;
 let probeTimer = null;
 
@@ -260,15 +263,49 @@ async function probeRound() {
   if (probeTimer.unref) probeTimer.unref();
 }
 
-// Ordered candidate list: VM backends rotated by RR (up only), then fallback.
+const FULL_WEIGHT = 1;
+const WARMUP_WEIGHT = 0.25;
+const smoothWeights = new Map();
+
+function backendWeight(b, now) {
+  if (typeof b.warmupUntil === 'number' && now < b.warmupUntil) return WARMUP_WEIGHT;
+  return FULL_WEIGHT;
+}
+
+// Ordered candidate list: weighted first VM backend (up only), remaining up VM
+// backends in round-robin order after it, then fallback.
 function nextCandidates() {
-  const n = backends.length;
-  const start = n > 0 ? rrPointer % n : 0;
-  if (n > 0) rrPointer = (rrPointer + 1) % n;
+  const now = Date.now();
+  const upEntries = [];
+  for (const b of backends) {
+    if (!b.up) {
+      if (smoothWeights.has(b)) smoothWeights.delete(b);
+      continue;
+    }
+    upEntries.push({ b, weight: backendWeight(b, now), current: 0 });
+  }
+  let totalWeight = 0;
+  let best = null;
+  for (const entry of upEntries) {
+    entry.current = (smoothWeights.get(entry.b) || 0) + entry.weight;
+    totalWeight += entry.weight;
+    if (!best || entry.current > best.current) best = entry;
+  }
   const list = [];
-  for (let i = 0; i < n; i++) {
-    const b = backends[(start + i) % n];
-    if (b.up) list.push(b);
+  if (best) {
+    for (const entry of upEntries) {
+      smoothWeights.set(
+        entry.b,
+        entry === best ? entry.current - totalWeight : entry.current,
+      );
+    }
+    const chosen = best.b;
+    list.push(chosen);
+    const chosenIndex = backends.indexOf(chosen);
+    for (let i = 1; i < backends.length; i++) {
+      const b = backends[(chosenIndex + i) % backends.length];
+      if (b.up && b !== chosen) list.push(b);
+    }
   }
   if (fallback) list.push(fallback);
   return list;

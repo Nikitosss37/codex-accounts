@@ -9,7 +9,7 @@
 #      SMS-код ловится тем же API; не удалось — запасной receive-smss; вручную — sms-code.txt;
 #   5) callback URL вставляется в stdin инструмента; итог в auto-login.log.
 # Запуск: py auto-login.py [фильтр по email или номеру]
-import json, os, re, subprocess, sys, time
+import hashlib, json, os, re, shutil, stat, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -170,22 +170,82 @@ _proxy_file = HERE / "proxy.json"
 PROXY = json.loads(_proxy_file.read_text(encoding="utf-8-sig")) if _proxy_file.exists() else {}
 
 
+def load_blocked_proxy_rules():
+    """Локальный список запрещённых прокси (~/.config/codex-accounts/blocked-proxies.json)."""
+    env = os.environ.get("CODEX_BLOCKED_PROXIES_FILE")
+    home = Path(os.environ.get("HOME") or str(Path.home()))
+    path = Path(env).expanduser() if isinstance(env, str) and env.strip() else home / ".config/codex-accounts/blocked-proxies.json"
+    hosts, hostports = set(), set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return hosts, hostports
+    def add_item(item):
+        if not isinstance(item, str) or not item.strip():
+            return
+        text = item.strip().lower()
+        if "://" in text:
+            try:
+                parts = urlsplit(text)
+            except Exception:
+                return
+            host = (parts.hostname or "").lower()
+            if not host:
+                return
+            try:
+                port = parts.port
+            except Exception:
+                port = None
+            if port:
+                hostports.add(f"{host}:{int(port)}")
+            else:
+                hosts.add(host)
+        elif ":" in text and text.rsplit(":", 1)[1].isdigit():
+            host, port = text.rsplit(":", 1)
+            if host:
+                hostports.add(f"{host}:{int(port)}")
+        elif text:
+            hosts.add(text)
+    items = data if isinstance(data, list) else []
+    if isinstance(data, dict):
+        for key in ("hosts", "hostports", "blocked"):
+            if isinstance(data.get(key), list):
+                items = list(items) + list(data[key])
+    for item in items:
+        add_item(item)
+    return hosts, hostports
+
+
+def _proxy_is_blocked(proxy, rules):
+    hosts, hostports = rules
+    hp = _proxy_hostport(proxy)
+    if not hp:
+        return False
+    host = hp.rsplit(":", 1)[0]
+    return hp in hostports or host in hosts
+
+
 def load_proxy_list():
     """Ротационные прокси из proxies.json (список dict'ов или строк 'host:port:user:pass').
     Нет файла — только немецкий из proxy.json."""
     f = HERE / "proxies.json"
-    if not f.exists():
-        return [PROXY]
     out = []
-    for item in json.loads(f.read_text(encoding="utf-8-sig")):
-        if isinstance(item, str):
-            parts = item.split(":", 3)
-            if len(parts) == 4:
-                out.append({"server": f"http://{parts[0]}:{parts[1]}",
-                            "username": parts[2], "password": parts[3]})
-        elif isinstance(item, dict) and item.get("server"):
-            out.append(item)
-    return out or [PROXY]
+    if f.exists():
+        try:
+            for item in json.loads(f.read_text(encoding="utf-8-sig")):
+                if isinstance(item, str):
+                    parts = item.split(":", 3)
+                    if len(parts) == 4:
+                        out.append({"server": f"http://{parts[0]}:{parts[1]}",
+                                    "username": parts[2], "password": parts[3]})
+                elif isinstance(item, dict) and item.get("server"):
+                    out.append(item)
+        except Exception:
+            out = []
+    if not out:
+        out = [PROXY]
+    blocked = load_blocked_proxy_rules()
+    return [cand for cand in out if not _proxy_is_blocked(cand, blocked)]
 
 
 def proxy_url(proxy):
@@ -1031,6 +1091,145 @@ def _check_deactivated(page, email, where=""):
     raise RuntimeError(f"ACCOUNT_DEACTIVATED: {email} ({where})")
 
 
+_CAMOUFOX_PROXY_MARKER = "proxy.marker"
+
+
+def _camoufox_profile_base_dir():
+    """Базовый каталог постоянных профилей Camoufox (права 700)."""
+    override = os.environ.get("CODEX_CAMOUFOX_PROFILE_DIR")
+    base = Path(override).expanduser() if override else STATE_DIR / "camoufox-profiles"
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(base, 0o700)
+    except Exception:
+        pass
+    st = os.lstat(base)
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError("каталог профилей Camoufox не является каталогом")
+    return base
+
+
+def _camoufox_profile_name(email):
+    """Уникальное безопасное имя каталога профиля для полного email (без коллизий доменов)."""
+    norm = (email or "").strip().lower()
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", norm).strip("._")[:80] or "account"
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+    return f"{safe}-{digest}"
+
+
+def _camoufox_proxy_hash(proxy):
+    """sha256 нормализованного URL прокси; сами логин/пароль нигде не сохраняются."""
+    proxy = proxy or {}
+    server = str(proxy.get("server") or "").strip()
+    if not server:
+        raw = "none"
+    else:
+        try:
+            norm_server = server if "://" in server else "http://" + server
+            parts = urlsplit(norm_server)
+            scheme = (parts.scheme or "http").lower()
+            host = (parts.hostname or "").lower()
+            port = parts.port or (443 if scheme == "https" else 80)
+            auth = ""
+            if proxy.get("username"):
+                auth = "{}:{}@".format(
+                    quote(str(proxy.get("username")), safe=""),
+                    quote(str(proxy.get("password") or ""), safe=""),
+                )
+            raw = f"{scheme}://{auth}{host}:{port}"
+        except Exception:
+            raw = server
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _read_camoufox_proxy_marker(path):
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            return f.read(256).strip()
+    except Exception:
+        return None
+
+
+def _write_camoufox_proxy_marker(profile_dir, value):
+    path = profile_dir / _CAMOUFOX_PROXY_MARKER
+    tmp = profile_dir / f".{_CAMOUFOX_PROXY_MARKER}.{os.getpid()}.tmp"
+    try:
+        os.unlink(str(tmp))
+    except FileNotFoundError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(value + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(str(tmp), 0o600)
+        os.replace(str(tmp), str(path))
+        try:
+            os.chmod(str(path), 0o600)
+        except Exception:
+            pass
+    except Exception:
+        try:
+            os.unlink(str(tmp))
+        except Exception:
+            pass
+        raise
+
+
+def _clear_camoufox_profile_dir(profile_dir):
+    """Удаляет только содержимое каталога профиля, не следуя по symlink."""
+    for entry in os.scandir(profile_dir):
+        if entry.is_symlink():
+            os.unlink(entry.path)
+        elif entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.unlink(entry.path)
+
+
+def prepare_camoufox_profile(email, proxy=None):
+    """Готовит постоянный профиль аккаунта; при смене прокси очищает только его."""
+    base = _camoufox_profile_base_dir()
+    name = _camoufox_profile_name(email)
+    profile_dir = base / name
+    if profile_dir.parent != base or profile_dir.name != name or not name:
+        raise RuntimeError("небезопасный путь профиля Camoufox")
+    if profile_dir.parent.resolve(strict=True) != base.resolve(strict=True):
+        raise RuntimeError("профиль Camoufox вне базового каталога")
+    if os.path.lexists(profile_dir):
+        st = os.lstat(profile_dir)
+        if not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError("путь профиля Camoufox занят или является symlink")
+        if st.st_uid != os.getuid():
+            raise RuntimeError("профиль Camoufox принадлежит другому пользователю")
+    else:
+        os.mkdir(profile_dir, 0o700)
+    try:
+        os.chmod(profile_dir, 0o700)
+    except Exception:
+        pass
+    want = _camoufox_proxy_hash(proxy)
+    marker = profile_dir / _CAMOUFOX_PROXY_MARKER
+    existing = _read_camoufox_proxy_marker(marker)
+    has_entries = any(True for _ in os.scandir(profile_dir))
+    if existing != want:
+        if existing is None and has_entries:
+            _clear_camoufox_profile_dir(profile_dir)
+            log("  профиль Camoufox очищен: не найдена метка прокси")
+        elif existing != want and existing is not None:
+            _clear_camoufox_profile_dir(profile_dir)
+            log("  профиль Camoufox очищен: привязка к прокси изменилась")
+        _write_camoufox_proxy_marker(profile_dir, want)
+    return profile_dir
+
+
 def browser_login(url, acc, proc, proxy=None):
     from camoufox.sync_api import Camoufox
     global _CURRENT_EMAIL
@@ -1043,8 +1242,10 @@ def browser_login(url, acc, proc, proxy=None):
         if proxy.get("username"):
             proxy_cfg["username"] = proxy["username"]
             proxy_cfg["password"] = proxy["password"]
+    profile_dir = prepare_camoufox_profile(email, proxy)
     with Camoufox(headless=False, humanize=True, i_know_what_im_doing=True, geoip=True,
-                  proxy=proxy_cfg) as browser:
+                  proxy=proxy_cfg, persistent_context=True,
+                  user_data_dir=str(profile_dir)) as browser:
         page = browser.new_page()
         page.goto(url, wait_until="domcontentloaded", timeout=90000)
         time.sleep(3)
@@ -1237,6 +1438,10 @@ def main():
         else:
             proxy = ensure_assigned_proxy(email)
             if proxy is None:
+                if not proxies:
+                    log("  прокси не закреплён и свободных прокси нет — аккаунт пропущен")
+                    fail += 1
+                    continue
                 base = proxy_flag if proxy_flag is not None else i - 1
                 proxy = proxies[base % len(proxies)]
                 log(f"  прокси не закреплён — временно {_proxy_hostport(proxy) or proxy.get('server') or 'без прокси'}")

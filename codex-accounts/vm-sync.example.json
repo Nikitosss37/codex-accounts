@@ -42,5 +42,6 @@
   "poll_interval_sec": 8,
   "invalid_token_cooldown_sec": 600,
   "error_cooldown_sec": 120,
-  "provision_timeout_sec": 180
+  "provision_timeout_sec": 180,
+  "warmup_hours": 48
 }
