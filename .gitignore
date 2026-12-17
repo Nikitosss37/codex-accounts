@@ -1,0 +1,30 @@
+# GUI — собственный репозиторий (codex-accounts/account-gui/.git)
+codex-accounts/account-gui/
+# бинарники и архивы
+*.exe
+*.zip
+/codex-accounts/codex-accounts-gui
+# артефакты и данные
+debug/
+dist/
+target/
+opencode-this-dialog.db
+__pycache__/
+*.log
+*.png
+# бэкапы
+*.bak*
+codex-accounts/proxy.json
+codex-accounts/5sim.json
+codex-accounts-ubuntu/seed/
+codex-accounts/accounts.txt
+codex-accounts/gmail.json
+codex-accounts/proxies.json
+codex-accounts/codex-watchdog.config.json
+codex-accounts/test_new_proxies.py
+codex-accounts/login-*.out.txt
+codex-accounts/webshare-proxies.txt
+*.log.err
+*.pid
+codex-accounts/*probe*
+codex-accounts/signup_*.txt
