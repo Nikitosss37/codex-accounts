@@ -1,9 +1,10 @@
 # Codex Accounts
 
-Пул аккаунтов ChatGPT/Codex для Ubuntu: окно управления аккаунтами, автоматический вход,
-ротация по лимитам, отдельный прокси на каждый аккаунт и авторемонт служб.
+Пул аккаунтов ChatGPT/Codex для **Ubuntu** и **Windows**: окно управления аккаунтами,
+автоматический вход, ротация по лимитам, отдельный прокси на каждый аккаунт и авторемонт.
 
 ![Ubuntu 24.04/26.04](https://img.shields.io/badge/Ubuntu-24.04%20%7C%2026.04-E95420?logo=ubuntu&logoColor=white)
+![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)
 ![Python 3](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Node.js 22+](https://img.shields.io/badge/Node.js-22.19%2B-339933?logo=node.js&logoColor=white)
 ![License MIT](https://img.shields.io/badge/License-MIT-green.svg)
@@ -29,31 +30,31 @@
 
 ## Требования
 
-- Ubuntu **24.04** или **26.04** (x86_64), доступ в интернет.
+- **Ubuntu 24.04 / 26.04** (x86_64) или **Windows 10/11** (x64), доступ в интернет.
 - Желательно официальное приложение **ChatGPT/Codex** для Linux (`.deb`):
   скачайте с [openai.com/codex](https://openai.com/codex) и установите.
 - **Свои** аккаунты ChatGPT (почта, пароль, TOTP-секрет) и **свой** прокси.
 
 ## Установка
 
-### Вариант 1 — через git
+### Ubuntu / Linux
 
 ```bash
 git clone https://github.com/Nikitosss37/codex-accounts.git
 bash codex-accounts/codex-accounts-ubuntu/install.sh
 ```
 
-### Вариант 2 — через ZIP
+Или скачайте ZIP (**Code → Download ZIP**), распакуйте и выполните
+`bash codex-accounts-ubuntu/install.sh`.
 
-1. Нажмите **Code → Download ZIP** и распакуйте архив.
-2. В распакованной папке выполните:
+### Windows 10/11
 
-```bash
-bash codex-accounts-ubuntu/install.sh
-```
+1. Скачайте ZIP (**Code → Download ZIP**) и распакуйте (или `git clone`).
+2. Откройте папку `codex-accounts-windows` и запустите **`install.cmd`** двойным кликом.
+3. Подробная инструкция — в [codex-accounts-windows/README.md](codex-accounts-windows/README.md).
 
-Установщик сам поставит Node.js и `codex-multi-auth`, скопирует скрипты, создаст службы,
-ярлык ChatGPT, окно аккаунтов и Python-зависимости для авто-входа. Повторный запуск безопасен —
+Установщики сами поставят зависимости, скопируют скрипты, создадут службы/автозапуск, ярлык
+ChatGPT, окно аккаунтов и Python-зависимости для авто-входа. Повторный запуск безопасен —
 аккаунты, токены, прокси и настройки не затираются.
 
 ## Настройка после установки
@@ -114,6 +115,11 @@ codex-accounts-ubuntu/
 ├── README.md           # подробная инструкция по установке
 ├── bin/                # готовое окно аккаунтов (GUI)
 └── scripts/            # скрипты входа, роутера, мониторинга и бэкапов
+codex-accounts-windows/
+├── install.cmd / install.ps1  # установщик для Windows 10/11
+├── README.md                  # инструкция для Windows
+├── bin/                       # окно аккаунтов (exe)
+└── scripts/                   # скрипты для Windows
 codex-accounts/         # те же скрипты в рабочей папке проекта
 ```
 

@@ -2,6 +2,7 @@
 codex-accounts/account-gui/
 # бинарники и архивы
 *.exe
+!codex-accounts-windows/bin/codex-accounts-gui.exe
 *.zip
 /codex-accounts/codex-accounts-gui
 # артефакты и данные

@@ -23,6 +23,10 @@ def default_target():
         home / ".local/node/lib" / rel,
         home / ".local/npm/lib" / rel,
     ]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "npm" / rel)
+    candidates.append(home / "AppData/Roaming/npm" / rel)
     for path in candidates:
         if path.is_file():
             return str(path)
