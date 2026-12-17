@@ -8,6 +8,8 @@
 #    banner-watchdog.mjs alive (hides the stale usage banner without restart).
 # Log: %USERPROFILE%\.codex\multi-auth\app-bind\router-watchdog.log
 
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+
 $routerCmd = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\Codex Multi Auth Runtime Router.cmd'
 $log = Join-Path $env:USERPROFILE '.codex\multi-auth\app-bind\router-watchdog.log'
 
@@ -39,21 +41,36 @@ if (-not $nodeExe) {
 }
 if (-not $nodeExe) { $nodeExe = 'node' }
 
+# Порт и путь автозапуска берём из bind-state (порт выбирает codex-multi-auth).
+$routerPort = 7481
+$bindStatePath = Join-Path $env:USERPROFILE '.codex\multi-auth\app-bind\runtime-rotation-app-bind.json'
+try {
+    if (Test-Path $bindStatePath) {
+        $bs0 = Get-Content $bindStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($bs0.port) { $routerPort = [int]$bs0.port }
+        if ($bs0.startupPath -and (Test-Path $bs0.startupPath)) { $routerCmd = $bs0.startupPath }
+    }
+} catch {}
+
 # Optional proxy: quota refresh needs it (OpenAI usage API blocks RU IPs).
 # Reads proxy.json next to this script: { server, username, password }.
 $proxyFile = Join-Path (Split-Path -Parent $PSCommandPath) 'proxy.json'
 if (Test-Path $proxyFile) {
     try {
-        $pj = Get-Content $proxyFile -Raw | ConvertFrom-Json
-        if ($pj.server) {
-            $s = $pj.server -replace '^https?://', ''
+        $pj = Get-Content $proxyFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $server0 = [string]$pj.server
+        if ($server0 -and $server0 -notmatch '^https?://HOST:PORT/?$' -and $server0 -notmatch '^HOST:PORT/?$') {
+            $s = $server0 -replace '^https?://', ''
             if ($pj.username -and $pj.password) {
-                $env:HTTPS_PROXY = "http://$($pj.username):$($pj.password)@$s"
+                $u = [uri]::EscapeDataString([string]$pj.username)
+                $p = [uri]::EscapeDataString([string]$pj.password)
+                $env:HTTPS_PROXY = "http://${u}:${p}@${s}"
             } else {
                 $env:HTTPS_PROXY = "http://$s"
             }
             $env:HTTP_PROXY = $env:HTTPS_PROXY
             $env:NO_PROXY = 'localhost,127.0.0.1,::1'
+            $env:NODE_USE_ENV_PROXY = '1'
         }
     } catch {}
 }
@@ -143,13 +160,13 @@ function Sync-DesktopAuth([string]$LimitsJson) {
         $limitAccounts = @()
         if ($data -and $data.accounts) { $limitAccounts = @($data.accounts) }
         if (-not (Test-Path $storePath)) { return }
-        $store = Get-Content $storePath -Raw | ConvertFrom-Json
+        $store = Get-Content $storePath -Raw -Encoding UTF8 | ConvertFrom-Json
         if (-not $store -or -not $store.accounts -or $store.accounts.Count -eq 0) { return }
 
         $auth = $null
         $authExists = Test-Path $authPath
         if ($authExists) {
-            try { $auth = Get-Content $authPath -Raw | ConvertFrom-Json } catch { $auth = $null }
+            try { $auth = Get-Content $authPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $auth = $null }
         }
 
         $curEmail = ''
@@ -241,19 +258,49 @@ function Sync-DesktopAuth([string]$LimitsJson) {
         Set-Prop $auth 'email' $target.email
         Set-Prop $auth 'auth_mode' 'chatgpt'
         Set-Prop $auth 'OPENAI_API_KEY' $null
+        $oldAccountId = [string](Get-Prop $tokens 'account_id')
+        $newAccountId = [string]$target.accountId
+        $identityChanged = ($curIdx -lt 0) -or ($curEmail -ne ([string]$target.email).ToLower().Trim()) -or ($oldAccountId -and $newAccountId -and ($oldAccountId -ne $newAccountId))
         Set-Prop $tokens 'access_token' $target.accessToken
         Set-Prop $tokens 'refresh_token' $target.refreshToken
-        Set-Prop $tokens 'id_token' $target.accessToken
-        if ($target.accountId) { Set-Prop $tokens 'account_id' $target.accountId }
+        $targetIdToken = Get-Prop $target 'idToken'
+        if ($targetIdToken -and ([string]$targetIdToken).Trim()) {
+            Set-Prop $tokens 'id_token' $targetIdToken
+        } elseif ($identityChanged) {
+            if ($tokens -is [hashtable]) { $tokens.Remove('id_token') }
+            elseif ($tokens.PSObject.Properties['id_token']) { $tokens.PSObject.Properties.Remove('id_token') }
+        }
+        if ($target.accountId) {
+            Set-Prop $tokens 'account_id' $target.accountId
+        } elseif ($identityChanged -and $tokens -is [hashtable]) {
+            $tokens.Remove('account_id')
+        }
         $owner = $target.loginOwnerId
         if (-not $owner) { $owner = $target.login_owner_id }
-        if ($owner) { Set-Prop $tokens 'login_owner_id' $owner }
+        if ($owner) {
+            Set-Prop $tokens 'login_owner_id' $owner
+        } elseif ($identityChanged) {
+            if ($tokens -is [hashtable]) { $tokens.Remove('login_owner_id'); $tokens.Remove('oauth_provenance') }
+            else {
+                foreach ($nm in @('login_owner_id', 'oauth_provenance')) {
+                    if ($tokens.PSObject.Properties[$nm]) { $tokens.PSObject.Properties.Remove($nm) }
+                }
+            }
+        }
         $nowIso = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
         Set-Prop $auth 'last_refresh' $nowIso
         Set-Prop $auth 'codexMultiAuthSyncVersion' ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
 
         $json = $auth | ConvertTo-Json -Depth 30
-        [IO.File]::WriteAllText($authPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+        $tmpAuth = $authPath + '.tmp-watchdog'
+        [IO.File]::WriteAllText($tmpAuth, $json, (New-Object System.Text.UTF8Encoding($false)))
+        try {
+            if (Test-Path $authPath) { [IO.File]::Replace($tmpAuth, $authPath, $null) }
+            else { Move-Item -Path $tmpAuth -Destination $authPath -Force }
+        } catch {
+            Copy-Item -Path $tmpAuth -Destination $authPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -Path $tmpAuth -Force -ErrorAction SilentlyContinue
+        }
         try { $acl = Get-Acl $authPath; $acl.SetAccessRuleProtection($true, $false) } catch {}
         try {
             icacls $authPath /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null
@@ -289,12 +336,12 @@ Write-Log ('watchdog started, cli=' + $(if ($cli) { $cli } else { 'NOT FOUND' })
 
 while ($true) {
     try {
-        $listening = Get-NetTCPConnection -LocalPort 7481 -State Listen -ErrorAction SilentlyContinue
+        $listening = Get-NetTCPConnection -LocalPort $routerPort -State Listen -ErrorAction SilentlyContinue
         if (-not $listening) {
             Write-Log 'router down -> restart'
             Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', "`"$routerCmd`"" -WindowStyle Hidden
             Start-Sleep -Seconds 15
-            $listening = Get-NetTCPConnection -LocalPort 7481 -State Listen -ErrorAction SilentlyContinue
+            $listening = Get-NetTCPConnection -LocalPort $routerPort -State Listen -ErrorAction SilentlyContinue
             if ($listening) { Write-Log ('router restarted OK (pid ' + ($listening.OwningProcess -join ',') + ')') }
             else { Write-Log 'router STILL down after restart' }
         }

@@ -129,6 +129,39 @@ def _open_secure(path, mode="a", encoding="utf-8", errors=None):
     return os.fdopen(fd, mode, **kw)
 
 
+def stop_login_proc(proc, wait=5):
+    """Останавливает login-процесс; на Windows — всё дерево (cmd -> node)."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=10,
+                )
+            except Exception:
+                try: proc.kill()
+                except Exception: pass
+        else:
+            try:
+                proc.terminate()
+                proc.wait(timeout=wait)
+            except Exception:
+                try: proc.kill()
+                except Exception: pass
+        try:
+            proc.wait(timeout=wait)
+        except Exception:
+            try: proc.kill()
+            except Exception: pass
+    except Exception:
+        pass
+
+
 def debug_suffix():
     parts = [_safe_name(_CURRENT_EMAIL), f"p{os.getpid()}"]
     return "-".join(p for p in parts if p)
@@ -1252,10 +1285,7 @@ def main():
             txt = outfile.read_text(encoding="utf-8", errors="replace") if outfile.exists() else ""
             log(f"  НЕ НАЙДЕН OAuth URL. Вывод: {txt[:400]}")
             fail += 1
-            try: proc.kill()
-            except Exception: pass
-            try: proc.wait(timeout=5)
-            except Exception: pass
+            stop_login_proc(proc)
             continue
         log(f"  OAuth URL получен, вожу браузер...")
         deactivated = False
@@ -1265,15 +1295,7 @@ def main():
         except TooManyPhoneRequests:
             log("  OpenAI: слишком много phone-верификаций с этого IP — прокси аккаунта не меняю, аккаунт пропущен")
             fail += 1
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            stop_login_proc(proc)
             continue
         except Exception as e:
             log(f"  ОШИБКА браузера: {e}")
@@ -1282,30 +1304,10 @@ def main():
                 log("  аккаунт заблокирован/удалён OpenAI — другие прокси не помогут")
             else:
                 fail += 1
-                try:
-                    if proc.poll() is None:
-                        proc.terminate()
-                        proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                stop_login_proc(proc)
                 continue
         if deactivated:
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    pass
+            stop_login_proc(proc)
             fail += 1
             log("  АККАУНТ ЗАБЛОКИРОВАН/УДАЛЁН OpenAI — вход прекращён")
             continue
@@ -1316,18 +1318,7 @@ def main():
             time.sleep(2)
         if proc.poll() is None:
             # Не даём login --manual висеть и держать порт 1455.
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    pass
+            stop_login_proc(proc)
         txt = outfile.read_text(encoding="utf-8", errors="replace") if outfile.exists() else ""
         exit_code = proc.poll()
         if exit_code == 0 or ("success" in txt.lower() and "failed" not in txt.lower()):

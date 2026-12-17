@@ -32,12 +32,12 @@ function Add-UserPath([string]$dir) {
     if (-not $cur) { $cur = '' }
     $parts = @($cur.Split(';') | Where-Object { $_ -ne '' })
     if ($parts -notcontains $dir) {
-        $new = if ($cur.TrimEnd(';')) { $cur.TrimEnd(';') + ';' + $dir } else { $dir }
+        $new = if ($cur) { $dir + ';' + $cur } else { $dir }
         [Environment]::SetEnvironmentVariable('Path', $new, 'User')
     }
     $envParts = @($env:Path.Split(';') | Where-Object { $_ -ne '' })
     if ($envParts -notcontains $dir) {
-        $env:Path = $env:Path + ';' + $dir
+        $env:Path = $dir + ';' + $env:Path
     }
 }
 
@@ -141,9 +141,18 @@ try {
         }
     }
     if (-not $python) { throw 'Python 3.10+ не найден. Установите Python с python.org и запустите install.cmd снова.' }
+    if (-not (Get-Command 'py.exe' -ErrorAction SilentlyContinue)) {
+        # Окно аккаунтов запускает скрипты через лаунчер py — если его нет, ставим Python с лаунчером.
+        Install-WingetPackage 'Python.Python.3.12' 'Python 3.12 (с лаунчером py)' | Out-Null
+        $py2 = Find-Python
+        if ($py2) { $python = $py2 }
+    }
     Write-Host ('Python: ' + $python)
     $pyDir = Split-Path -Parent $python
     Add-UserPath $pyDir
+    if (-not (Get-Command 'py.exe' -ErrorAction SilentlyContinue)) {
+        Write-Host 'ВНИМАНИЕ: лаунчер py.exe не найден — окно аккаунтов может не запустить скрипты.' -ForegroundColor Yellow
+    }
 
     $node = Find-Node
     if (-not $node) {
@@ -198,7 +207,8 @@ try {
     $scripts = @(
         'auto-login.py', 'fivesim_api.py', 'sms_service.py', 'totp.py',
         'apply-per-account-proxy-patch.py', 'banner-watchdog.mjs',
-        'router-watchdog.ps1', 'router-launcher.ps1'
+        'router-watchdog.ps1', 'router-launcher.ps1',
+        'health-check.py', 'backup.py', 'diagnostics.py', 'version-switch.py'
     )
     foreach ($s in $scripts) {
         $src = Join-Path $SelfDir ('scripts\' + $s)
@@ -249,34 +259,26 @@ service_tier = "priority"
         Write-Host ('Уже есть: ' + $configPath + ' (не трогаю)')
     }
 
-    # bind-state (если нет — создаём с новыми случайными ключами)
+    # Привязка приложения к локальному роутеру штатной командой пакета:
+    # корректный bind-state (с boundConfigHash), дополнение config.toml и автозапуск.
+    $env:CODEX_MULTI_AUTH_DIR = $MultiDir
+    $env:CODEX_MULTI_AUTH_APP_BIND_DIR = $AppBindDir
     $bindStatePath = Join-Path $AppBindDir 'runtime-rotation-app-bind.json'
-    if (-not (Test-Path $bindStatePath)) {
-        $bind = [ordered]@{
-            nativeOpenai = $true
-            version = 1
-            platform = 'win32'
-            host = '127.0.0.1'
-            port = $RouterPort
-            baseUrl = "http://127.0.0.1:$RouterPort"
-            configPath = $configPath
-            statePath = $bindStatePath
-            backupPath = (Join-Path $AppBindDir 'codex-config-backup.json')
-            statusPath = (Join-Path $AppBindDir 'runtime-rotation-app-bind-status.json')
-            logPath = (Join-Path $AppBindDir 'runtime-rotation-app-router.log')
-            nodePath = $node
-            routerScriptPath = $routerScript
-            startupPath = $null
-            launchAgentPath = $null
-            clientApiKey = (New-RandomHex 16)
-            identityToken = (New-RandomHex 24)
-            boundConfigHash = ''
-            updatedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $bindCmd = $cli
+    if (-not $bindCmd -or -not (Test-Path $bindCmd)) {
+        $bindCmd = (Get-Command 'codex-multi-auth.cmd' -ErrorAction SilentlyContinue).Source
+    }
+    Write-Host 'Привязываю приложение к роутеру (codex-multi-auth rotation bind-app --native)...'
+    if ($bindCmd -and (Test-Path $bindCmd)) {
+        & $bindCmd rotation bind-app --native
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host 'ВНИМАНИЕ: bind-app завершился с ошибкой — приложение может не видеть роутер.' -ForegroundColor Yellow
         }
-        Write-Utf8NoBom $bindStatePath ($bind | ConvertTo-Json -Depth 10)
-        Write-Host 'Создан bind-state.'
     } else {
-        Write-Host ('Уже есть: ' + $bindStatePath)
+        Write-Host 'ВНИМАНИЕ: не найден codex-multi-auth.cmd для привязки приложения.' -ForegroundColor Yellow
+    }
+    if (-not (Test-Path $bindStatePath)) {
+        Write-Host 'ВНИМАНИЕ: bind-state не создан — перезапустите install.cmd после исправления ошибки.' -ForegroundColor Yellow
     }
 
     # Патч: каждый аккаунт ходит через свой прокси
@@ -308,8 +310,10 @@ service_tier = "priority"
     }
     $browserFound = $false
     foreach ($cand in @(
+        (Join-Path $env:LOCALAPPDATA 'camoucat\Cache\browsers'),
         (Join-Path $env:LOCALAPPDATA 'camoucat\browsers'),
         (Join-Path $HomeDir '.cache\camoucat\browsers'),
+        (Join-Path $env:LOCALAPPDATA 'camoufox\Cache\browsers'),
         (Join-Path $env:LOCALAPPDATA 'camoufox\browsers')
     )) {
         if ($cand -and (Test-Path $cand)) { $browserFound = $true; break }
@@ -339,17 +343,33 @@ service_tier = "priority"
     }
 
     Say 'Запуск'
-    # Запускаем роутер, сторожа и окно (если ещё не запущены).
-    Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', ('"' + $routerCmdPath + '"') -WindowStyle Hidden
-    $wdRunning = $false
+    # Перезапускаем сторож, чтобы подхватились обновлённые скрипты.
     try {
         $procs = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue
         foreach ($p in $procs) {
-            if ($p.CommandLine -and $p.CommandLine -like '*router-watchdog.ps1*') { $wdRunning = $true; break }
+            if ($p.CommandLine -and $p.CommandLine -like '*router-watchdog.ps1*') {
+                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+            }
         }
     } catch {}
-    if (-not $wdRunning) {
-        Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (Join-Path $AccountsDir 'router-watchdog.ps1')) -WindowStyle Hidden
+    Start-Sleep -Milliseconds 300
+
+    # Если роутер ещё не слушает свой порт из bind-state — запускаем через лаунчер.
+    $routerPort = 7481
+    try {
+        if (Test-Path $bindStatePath) {
+            $bs = Get-Content $bindStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($bs.port) { $routerPort = [int]$bs.port }
+        }
+    } catch {}
+    $listening = Get-NetTCPConnection -LocalPort $routerPort -State Listen -ErrorAction SilentlyContinue
+    if (-not $listening) {
+        Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', ('"' + $routerCmdPath + '"') -WindowStyle Hidden
+    }
+
+    $wdPath = Join-Path $AccountsDir 'router-watchdog.ps1'
+    if (Test-Path $wdPath) {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $wdPath + '"')) -WindowStyle Hidden
     }
     if ($guiExe -and (Test-Path $guiExe)) {
         Start-Process -FilePath $guiExe -WorkingDirectory $AccountsDir

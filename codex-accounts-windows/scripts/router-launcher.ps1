@@ -48,7 +48,7 @@ if (Test-Path $ProxyFile) {
     try {
         $pj = Get-Content $ProxyFile -Raw -Encoding UTF8 | ConvertFrom-Json
         $server = [string]$pj.server
-        if ($server -and $server -notmatch 'HOST' -and $server -notmatch 'PORT') {
+        if ($server -and $server -notmatch '^https?://HOST:PORT/?$' -and $server -notmatch '^HOST:PORT/?$') {
             $s = $server -replace '^https?://', ''
             if ($pj.username -and $pj.password -and $s) {
                 $u = [uri]::EscapeDataString([string]$pj.username)
