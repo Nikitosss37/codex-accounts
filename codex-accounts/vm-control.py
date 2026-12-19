@@ -116,7 +116,7 @@ def ensure_pc_on(cfg):
             print(f"Второй ПК включился за {int(time.time() - started)} с", flush=True)
             return
         elapsed = int(time.time() - started)
-        if elapsed - last_report >= 20:
+        if elapsed - last_report >= 10:
             last_report = elapsed
             print(f"Жду включения второго ПК… прошло {elapsed} с", flush=True)
     raise RuntimeError(
@@ -202,6 +202,7 @@ def main(argv=None):
             print("VM pause requested")
         else:
             ensure_pc_on(cfg)
+            print("Второй ПК на связи — снимаю паузу с VM…", flush=True)
             set_paused(cfg, False)
             print("VM resume requested")
         return 0
