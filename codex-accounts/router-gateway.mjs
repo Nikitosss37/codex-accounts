@@ -113,6 +113,20 @@ function loadConfig() {
         typeof b.warmup_until === 'number' && Number.isFinite(b.warmup_until)
           ? b.warmup_until
           : null,
+      warmupStartedAt:
+        typeof b.warmup_started_at === 'number' && Number.isFinite(b.warmup_started_at)
+          ? b.warmup_started_at
+          : null,
+      warmupPercents: Array.isArray(b.warmup_percents)
+        ? b.warmup_percents
+            .map(Number)
+            .filter((n) => Number.isFinite(n) && n > 0 && n <= 100)
+        : null,
+      warmupBudgets: Array.isArray(b.warmup_budgets)
+        ? b.warmup_budgets
+            .map(Number)
+            .filter((n) => Number.isFinite(n) && n >= 0)
+        : null,
       up: false,
       _kind: 'backend',
     };
@@ -143,6 +157,24 @@ function loadConfig() {
 
   const numOr = (v, d) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : d);
 
+  // Секция прогрева: длительность кулдауна и пути к квотам/пулу аккаунтов.
+  const warmupRaw = cfg.warmup && typeof cfg.warmup === 'object' ? cfg.warmup : {};
+  const cooldownNum = Number(warmupRaw.cooldown_minutes);
+  const warmupSettings = {
+    cooldownMs:
+      (Number.isFinite(cooldownNum) && cooldownNum >= 0 ? cooldownNum : 30) * 60_000,
+    quotaCachePath: expandHome(
+      typeof warmupRaw.quota_cache === 'string' && warmupRaw.quota_cache
+        ? warmupRaw.quota_cache
+        : '~/.codex/multi-auth/quota-cache.json',
+    ),
+    accountsStorePath: expandHome(
+      typeof warmupRaw.accounts_store === 'string' && warmupRaw.accounts_store
+        ? warmupRaw.accounts_store
+        : '~/.codex/multi-auth/openai-codex-accounts.json',
+    ),
+  };
+
   return {
     configPath,
     listenHost,
@@ -150,6 +182,7 @@ function loadConfig() {
     statePath,
     backends,
     fallback,
+    warmupSettings,
     probeIntervalMs: numOr(cfg.probe_interval_ms, 2000),
     probeTimeoutMs: numOr(cfg.probe_timeout_ms, 700),
     connectTimeoutMs: numOr(cfg.connect_timeout_ms, 1500),
@@ -168,7 +201,7 @@ if (typeof WebSocket !== 'function' || typeof WebSocketServer !== 'function') {
   die('loaded ws module does not provide WebSocket/WebSocketServer');
 }
 
-const { listenHost, listenPort, statePath, backends, fallback, probeIntervalMs, probeTimeoutMs, connectTimeoutMs, pauseMs, failureStatuses } = cfg;
+const { listenHost, listenPort, statePath, backends, fallback, warmupSettings, probeIntervalMs, probeTimeoutMs, connectTimeoutMs, pauseMs, failureStatuses } = cfg;
 
 // ---------------------------------------------------------------------------
 // API key reader (best-effort, cached; re-reads when empty)
@@ -204,6 +237,7 @@ async function ensureApiKey() {
 // ---------------------------------------------------------------------------
 let stopping = false;
 let probeTimer = null;
+let quotaTimer = null;
 
 function backendLabel(b) {
   return `${b._kind} ${b.name} ${b.port}`;
@@ -264,22 +298,170 @@ async function probeRound() {
 }
 
 const FULL_WEIGHT = 1;
+// Legacy: ровный вес 0.25, если у бэкенда задан только warmup_until
+// (без warmup_started_at и кривой) — старые записи конфига.
 const WARMUP_WEIGHT = 0.25;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const smoothWeights = new Map();
+// Дневные бюджеты запросов: backend -> {date, count}; счёт сбрасывается при смене дня.
+const dailyUse = new Map();
+// Кулдаун выжженных аккаунтов: backend -> timestamp ms.
+const cooldownUntil = new Map();
+// Один лог на исчерпание дневного бюджета (backend -> дата).
+const budgetLogged = new Map();
 
-function backendWeight(b, now) {
-  if (typeof b.warmupUntil === 'number' && now < b.warmupUntil) return WARMUP_WEIGHT;
-  return FULL_WEIGHT;
+function todayKey(now) {
+  const d = new Date(now);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${mm}-${dd}`;
 }
 
-// Ordered candidate list: weighted first VM backend (up only), remaining up VM
-// backends in round-robin order after it, then fallback.
+// Состояние прогрева бэкенда: доля трафика (в процентах) и дневной бюджет.
+// Новые аккаунты (warmup_started_at + кривая) идут по дням: 15% / 35% / 70% / 100%.
+// Старые (только warmup_until) сохраняют legacy-поведение. null — прогрев закончен.
+function warmupInfo(b, now) {
+  if (typeof b.warmupUntil !== 'number' || now >= b.warmupUntil) return null;
+  if (
+    typeof b.warmupStartedAt === 'number' &&
+    Array.isArray(b.warmupPercents) &&
+    b.warmupPercents.length > 0
+  ) {
+    const dayIndex = Math.max(0, Math.floor((now - b.warmupStartedAt) / DAY_MS));
+    const idx = Math.min(dayIndex, b.warmupPercents.length - 1);
+    let budget = null;
+    if (
+      Array.isArray(b.warmupBudgets) &&
+      b.warmupBudgets.length > 0 &&
+      dayIndex < b.warmupBudgets.length
+    ) {
+      budget = b.warmupBudgets[dayIndex];
+    }
+    return { percent: b.warmupPercents[idx], budget, dayIndex };
+  }
+  return { percent: WARMUP_WEIGHT * 100, budget: null, dayIndex: 0 };
+}
+
+function backendWeight(b, now) {
+  const info = warmupInfo(b, now);
+  return info ? info.percent / 100 : FULL_WEIGHT;
+}
+
+// Учёт отправленного запроса (для дневных бюджетов прогрева).
+function noteRequest(b, now) {
+  if (!b || b._kind !== 'backend') return;
+  const key = todayKey(now);
+  const rec = dailyUse.get(b);
+  if (!rec || rec.date !== key) dailyUse.set(b, { date: key, count: 1 });
+  else rec.count += 1;
+}
+
+// Сколько запросов осталось в сегодняшнем бюджете (Infinity — без лимита).
+function warmupBudgetLeft(b, now) {
+  const info = warmupInfo(b, now);
+  if (!info || info.budget == null) return Infinity;
+  const rec = dailyUse.get(b);
+  if (!rec || rec.date !== todayKey(now)) return info.budget;
+  return Math.max(0, info.budget - rec.count);
+}
+
+function setCooldown(b, untilMs, reason) {
+  const now = Date.now();
+  const target = Math.max(untilMs, now);
+  const cur = cooldownUntil.get(b) || 0;
+  if (target <= cur) return;
+  cooldownUntil.set(b, target);
+  log(
+    `[warmup] ${backendLabel(b)}: кулдаун до ${new Date(target).toLocaleString('ru-RU')} (${reason})`,
+  );
+}
+
+function inCooldown(b, now) {
+  const until = cooldownUntil.get(b);
+  if (typeof until !== 'number') return false;
+  if (until <= now) {
+    cooldownUntil.delete(b);
+    return false;
+  }
+  return true;
+}
+
+// Автокулдаун при выжигании: сверяет пул аккаунтов (email -> accountId) с
+// кэшем квот и ставит кулдаун аккаунтам с 429 или окном в 100% — до сброса окна.
+function refreshQuotaCooldowns() {
+  if (stopping) return;
+  let quota = null;
+  let store = null;
+  try {
+    quota = JSON.parse(fs.readFileSync(warmupSettings.quotaCachePath, 'utf8'));
+  } catch {
+    return;
+  }
+  try {
+    store = JSON.parse(fs.readFileSync(warmupSettings.accountsStorePath, 'utf8'));
+  } catch {
+    store = null;
+  }
+  if (!quota || typeof quota !== 'object') return;
+  const byAccountId =
+    quota.byAccountId && typeof quota.byAccountId === 'object' ? quota.byAccountId : {};
+  const emailToId = new Map();
+  if (store && Array.isArray(store.accounts)) {
+    for (const acc of store.accounts) {
+      if (
+        acc &&
+        typeof acc === 'object' &&
+        typeof acc.email === 'string' &&
+        acc.accountId != null
+      ) {
+        emailToId.set(acc.email.trim().toLowerCase(), String(acc.accountId));
+      }
+    }
+  }
+  const now = Date.now();
+  for (const b of backends) {
+    const email = typeof b.email === 'string' ? b.email.trim().toLowerCase() : '';
+    const accountId = email ? emailToId.get(email) : null;
+    const entry = accountId ? byAccountId[accountId] : null;
+    if (!entry || typeof entry !== 'object') continue;
+    const windows = [];
+    for (const w of [entry.primary, entry.secondary]) {
+      if (w && typeof w === 'object' && Number(w.usedPercent) >= 100) windows.push(w);
+    }
+    const rateLimited = entry.status === 429;
+    if (!rateLimited && windows.length === 0) continue;
+    let until = now + warmupSettings.cooldownMs;
+    for (const w of windows) {
+      if (
+        typeof w.resetAtMs === 'number' &&
+        Number.isFinite(w.resetAtMs) &&
+        w.resetAtMs > until
+      ) {
+        until = w.resetAtMs;
+      }
+    }
+    setCooldown(b, until, windows.length > 0 ? 'лимит 100%' : '429 в кэше квот');
+  }
+}
+
+// Ordered candidate list: weighted first VM backend (up only, not in
+// cooldown, daily warmup budget not exhausted), remaining up VM backends in
+// round-robin order after it (same filters), then fallback.
 function nextCandidates() {
   const now = Date.now();
   const upEntries = [];
   for (const b of backends) {
     if (!b.up) {
       if (smoothWeights.has(b)) smoothWeights.delete(b);
+      continue;
+    }
+    if (inCooldown(b, now)) continue;
+    if (warmupBudgetLeft(b, now) <= 0) {
+      const key = todayKey(now);
+      if (budgetLogged.get(b) !== key) {
+        budgetLogged.set(b, key);
+        log(`[warmup] ${backendLabel(b)}: дневной бюджет исчерпан, отдыхает до завтра`);
+      }
       continue;
     }
     upEntries.push({ b, weight: backendWeight(b, now), current: 0 });
@@ -301,13 +483,14 @@ function nextCandidates() {
     }
     const chosen = best.b;
     list.push(chosen);
+    const available = new Set(upEntries.map((e) => e.b));
     const chosenIndex = backends.indexOf(chosen);
     for (let i = 1; i < backends.length; i++) {
       const b = backends[(chosenIndex + i) % backends.length];
-      if (b.up && b !== chosen) list.push(b);
+      if (b.up && b !== chosen && available.has(b)) list.push(b);
     }
   }
-  if (fallback) list.push(fallback);
+  if (fallback && !inCooldown(fallback, now)) list.push(fallback);
   return list;
 }
 
@@ -635,6 +818,9 @@ function attemptHttp(backend, req, body, clientSocket, setCurrent, key, isClient
       if (failureStatuses.has(status)) {
         phase = 'done';
         setCurrent(null);
+        if (status === 429) {
+          setCooldown(backend, Date.now() + warmupSettings.cooldownMs, '429 от бэкенда');
+        }
         log(`[${backendLabel(backend)}] status ${status}, trying next`);
         try {
           upRes.destroy();
@@ -699,6 +885,7 @@ async function handleHttp(req, res) {
   for (let i = 0; i < candidates.length; i++) {
     if (clientClosed || clientSocket.destroyed) return;
     const backend = candidates[i];
+    noteRequest(backend, Date.now());
     const outcome = await attemptHttp(
       backend,
       req,
@@ -917,6 +1104,7 @@ function tryNextCandidate(session, pending) {
   }
   pending.tried.add(next);
   pending.backend = next;
+  noteRequest(next, Date.now());
   pending.claimed = false;
   sendCreateAttempt(session, pending, next);
 }
@@ -1237,6 +1425,7 @@ function shutdown(signal) {
   if (stopping) return;
   stopping = true;
   if (probeTimer) clearTimeout(probeTimer);
+  if (quotaTimer) clearInterval(quotaTimer);
   log(`received ${signal}, shutting down`);
   try {
     for (const client of wss.clients) {
@@ -1268,6 +1457,19 @@ process.on('uncaughtException', (err) => {
   } catch (err) {
     log(`initial probe error: ${err.message}`);
   }
+  try {
+    refreshQuotaCooldowns();
+  } catch (err) {
+    log(`initial quota cooldown error: ${err && err.message}`);
+  }
+  quotaTimer = setInterval(() => {
+    try {
+      refreshQuotaCooldowns();
+    } catch (err) {
+      log(`quota cooldown error: ${err && err.message}`);
+    }
+  }, 30_000);
+  if (quotaTimer.unref) quotaTimer.unref();
   server.listen(listenPort, listenHost, () => {
     log(
       `listening ${listenHost}:${listenPort} backends=${backends

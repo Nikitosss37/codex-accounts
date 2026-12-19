@@ -89,6 +89,16 @@ DEFAULTS = {
     "poll_interval_sec": 8, "invalid_token_cooldown_sec": 600,
     "error_cooldown_sec": 120, "provision_timeout_sec": 180,
     "warmup_hours": 48,
+    # Прогрев новых аккаунтов: доля трафика и дневной бюджет запросов по дням.
+    # day_percents[0] — первый день после добавления; день с индексом >= len —
+    # полный трафик. daily_budgets[i] — лимит запросов на i-й день (None/конец
+    # списка — без лимита). cooldown_minutes — пауза аккаунту при выжигании.
+    "warmup": {
+        "enabled": True, "days": 3,
+        "day_percents": [15, 35, 70, 100],
+        "daily_budgets": [30, 80, 150],
+        "cooldown_minutes": 30,
+    },
 }
 
 _LOG_FD = None
@@ -307,6 +317,29 @@ def _validate_config(cfg):
     if (isinstance(warmup, bool) or not isinstance(warmup, (int, float))
             or not math.isfinite(warmup) or warmup <= 0):
         bad("warmup_hours")
+    warmup_cfg = cfg.get("warmup")
+    if not isinstance(warmup_cfg, dict):
+        bad("warmup")
+    else:
+        if not isinstance(warmup_cfg.get("enabled"), bool):
+            bad("warmup.enabled")
+        days = warmup_cfg.get("days")
+        if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+            bad("warmup.days")
+        percents = warmup_cfg.get("day_percents")
+        if (not isinstance(percents, list) or not percents
+                or any(isinstance(p, bool) or not isinstance(p, (int, float))
+                       or not math.isfinite(p) or not 0 < p <= 100 for p in percents)):
+            bad("warmup.day_percents")
+        budgets = warmup_cfg.get("daily_budgets")
+        if not isinstance(budgets, list) or any(
+                isinstance(b, bool) or not isinstance(b, (int, float))
+                or not math.isfinite(b) or b < 0 for b in budgets):
+            bad("warmup.daily_budgets")
+        cooldown = warmup_cfg.get("cooldown_minutes")
+        if (isinstance(cooldown, bool) or not isinstance(cooldown, (int, float))
+                or not math.isfinite(cooldown) or cooldown < 0):
+            bad("warmup.cooldown_minutes")
     return cfg
 
 
@@ -1373,14 +1406,40 @@ def update_gateway(cfg, email, index, vm_name):
             raise RuntimeError("gateway backend host/port mismatch for existing email")
     else:
         slug = re.sub(r"[^a-z0-9]+", "", email.split("@")[0].split("+")[0].lower())[:12] or "acct"
-        warmup_hours = float(cfg.get("warmup_hours", 48))
-        backends.append({"name": f"acc{index}-{slug}", "email": email,
-                         "host": expected_host, "port": expected_port,
-                         "warmup_until": int((time.time() + warmup_hours * 3600) * 1000)})
+        now_ms = int(time.time() * 1000)
+        warmup_cfg = cfg.get("warmup") or {}
+        new_backend = {"name": f"acc{index}-{slug}", "email": email,
+                       "host": expected_host, "port": expected_port}
+        if warmup_cfg.get("enabled", True):
+            # Прогрев: кривая трафика и дневные бюджеты по дням (всё из конфига).
+            days = int(warmup_cfg.get("days", 3))
+            new_backend["warmup_started_at"] = now_ms
+            new_backend["warmup_until"] = now_ms + days * 86_400_000
+            new_backend["warmup_percents"] = list(
+                warmup_cfg.get("day_percents", [15, 35, 70, 100]))
+            new_backend["warmup_budgets"] = list(
+                warmup_cfg.get("daily_budgets", [30, 80, 150]))
+        else:
+            warmup_hours = float(cfg.get("warmup_hours", 48))
+            new_backend["warmup_until"] = now_ms + int(warmup_hours * 3600 * 1000)
+        backends.append(new_backend)
         backends.sort(key=lambda b: int(b.get("port") or 0) if isinstance(b, dict) else 0)
         gateway["backends"] = backends
-        atomic_write_json(path, gateway, 0o600)
         added = True
+    # Секция прогрева шлюза: время кулдауна и пути к квотам/пулу аккаунтов.
+    warmup_cfg = cfg.get("warmup") or {}
+    warmup_section = {
+        "cooldown_minutes": warmup_cfg.get("cooldown_minutes", 30),
+        "quota_cache": cfg.get("quota_cache",
+                               "~/.codex/multi-auth/quota-cache.json"),
+        "accounts_store": cfg.get("accounts_store",
+                                  "~/.codex/multi-auth/openai-codex-accounts.json"),
+    }
+    section_changed = gateway.get("warmup") != warmup_section
+    if section_changed:
+        gateway["warmup"] = warmup_section
+    if added or section_changed:
+        atomic_write_json(path, gateway, 0o600)
     env = _gateway_env()
     try:
         res = subprocess.run(["systemctl", "--user", "restart", cfg["gateway_service"]],
