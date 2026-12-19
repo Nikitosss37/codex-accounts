@@ -70,6 +70,10 @@ BACKUP_KEEP = 3
 FAILURE_NOTIFY_COOLDOWN = 30 * 60
 SUCCESS_NOTIFY_COOLDOWN = 30 * 60
 MISSING_LOG_COOLDOWN = 300
+# Переключать аккаунт приложения ДО полного исчерпания лимита:
+# при использовании >= порога(auth-sync) auth.json уходит на следующий аккаунт,
+# оставляя 1-2% запаса. Настраивается через AUTH_SYNC_SWITCH_AT_PERCENT.
+SWITCH_AT_PERCENT = int(os.environ.get("AUTH_SYNC_SWITCH_AT_PERCENT") or "98")
 _MISSING_LOG_TS = {}
 TARGET_MARKERS = ("/ChatGPT", "chatgpt-26.1209", "/usr/lib/chatgpt/")
 SKIP_BASENAMES = {
@@ -790,6 +794,133 @@ def _create_auth_from_pool(pool):
     return True
 
 
+def refresh_quota_via_cli():
+    """Обновить квоты через codex-ma limits --refresh (пишет quota-cache.json).
+
+    Возвращает True при успехе; при неудаче используется кэш как есть.
+    """
+    codex_ma = shutil.which("codex-ma")
+    if not codex_ma:
+        node = _find_node_binary()
+        if node:
+            candidate = Path(str(node)).parent / "codex-ma"
+            if candidate.exists():
+                codex_ma = str(candidate)
+    if not codex_ma:
+        return False
+    try:
+        res = subprocess.run(
+            [codex_ma, "limits", "--json", "--refresh"],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def current_usage_percent(quota, account_id, email):
+    """Использование аккаунта: max(5h, week) в процентах; None — нет данных."""
+    by_id = quota.get("byAccountId") if isinstance(quota.get("byAccountId"), dict) else {}
+    by_email = quota.get("byEmail") if isinstance(quota.get("byEmail"), dict) else {}
+    entry = None
+    aid = str(account_id or "")
+    em = str(email or "").strip().lower()
+    if aid and isinstance(by_id.get(aid), dict):
+        entry = by_id[aid]
+    elif em and isinstance(by_email.get(em), dict):
+        entry = by_email[em]
+    if not isinstance(entry, dict):
+        return None
+    values = []
+    for window in ("primary", "secondary"):
+        w = entry.get(window)
+        if isinstance(w, dict):
+            v = w.get("usedPercent")
+            if isinstance(v, (int, float)):
+                values.append(float(v))
+    return max(values) if values else None
+
+
+def maybe_switch_for_limit(pool, auth, state, current_email):
+    """Переключить аккаунт приложения до полного исчерпания лимита.
+
+    Если у текущего аккаунта использование >= SWITCH_AT_PERCENT (по умолчанию
+    98 — остаётся 1-2% запаса), auth.json переводится на следующий рабочий
+    аккаунт пула, приложение перезапускается. True — переключение сделано.
+    """
+    tokens = auth.get("tokens") if isinstance(auth.get("tokens"), dict) else {}
+    account_id = str(tokens.get("account_id") or "")
+    refresh_quota_via_cli()
+    quota = load_quota()
+    used = current_usage_percent(quota, account_id, current_email)
+    if used is None or used < SWITCH_AT_PERCENT:
+        return False
+    log(
+        f"лимит {mask_email(current_email)} занят на {used:.0f}% "
+        f"(порог {SWITCH_AT_PERCENT}%) — переключаю аккаунт приложения с запасом"
+    )
+    candidates = select_candidates(pool, auth, quota)
+    chosen = None
+    for acc in candidates:
+        result = probe_token(
+            acc.get("accessToken"),
+            acc.get("accountId"),
+            email=acc.get("email"),
+        )
+        if result == "valid":
+            chosen = acc
+            break
+        if result == "invalid":
+            log(f"кандидат отклонён: {mask_email(acc.get('email'))}")
+        else:
+            log(f"кандидат unknown (пропущен): {mask_email(acc.get('email'))}")
+    if chosen is None:
+        log_throttled(
+            "limit_switch_no_candidate",
+            f"все кандидаты для замены {mask_email(current_email)} недоступны или невалидны",
+        )
+        return False
+    chosen_used = current_usage_percent(
+        quota, chosen.get("accountId"), chosen.get("email")
+    )
+    if chosen_used is not None and chosen_used >= SWITCH_AT_PERCENT:
+        log_throttled(
+            "limit_switch_all_near",
+            "все аккаунты пула почти выжжены — остаюсь на текущем, повторю в следующем цикле",
+        )
+        return False
+    try:
+        new_auth = build_auth_from_account(auth, chosen)
+        write_auth(AUTH_PATH, new_auth)
+    except Exception as exc:
+        log(f"ошибка переключения auth.json по лимиту: {type(exc).__name__}")
+        return False
+    chosen_email = chosen.get("email")
+    log(f"переключено на {mask_email(chosen_email)} по лимиту (было {used:.0f}%)")
+    now_ts = time.time()
+    same_recent = (
+        state.get("last_switch_email") == str(chosen_email or "").strip().lower()
+        and now_ts - float(state.get("last_switch_notify_ts") or 0) < SUCCESS_NOTIFY_COOLDOWN
+    )
+    if not same_recent:
+        notify_send(
+            "Аккаунт Codex обновлён",
+            f"У аккаунта закончился лимит — приложение переключено на {mask_email(chosen_email)}",
+            urgency="normal",
+        )
+        state["last_switch_notify_ts"] = int(now_ts)
+    state["last_switch_email"] = str(chosen_email or "").strip().lower()
+    state["last_switch_at"] = now_iso()
+    state["last_status"] = "limit_switched"
+    state["last_check_at"] = now_iso()
+    restarted = restart_app()
+    log(f"перезапуск приложения Codex: {'success' if restarted else 'fail'}")
+    save_state(state)
+    return True
+
+
 def run_cycle():
     """Один цикл синхронизации. Возвращает True, если цикл обработан."""
     pool = read_json_file(POOL_PATH)
@@ -845,6 +976,8 @@ def run_cycle():
             log(f"проверка токена: valid ({mask_email(current_email)})")
         if state_changed:
             save_state(state)
+        # Запас по лимиту: переключиться ДО полного исчерпания (1-2%).
+        maybe_switch_for_limit(pool, auth, state, current_email)
         return True
 
     if status == "unknown":
