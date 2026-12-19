@@ -2,8 +2,9 @@
 """Управление паузой VM на втором ПК (Windows) для Codex Accounts.
 
 pause  — создать pause.flag (keepalive выключит/не будет запускать VM);
-resume — удалить pause.flag (keepalive поднимет все VM);
-status — вернуть JSON {"paused": true|false}.
+resume — удалить pause.flag (keepalive поднимет все VM); если второй ПК
+         выключен — сначала разбудить его Wake-on-LAN (windows.wol_mac);
+status — вернуть JSON {"paused": true|false, "pc_online": true|false}.
 
 Конфиг берётся из CODEX_VM_SYNC_CONFIG или ~/.config/codex-multi-auth/vm-sync.json
 (используются поля windows.* и необязательное pause_flag).
@@ -12,7 +13,9 @@ import argparse
 import base64
 import json
 import os
+import socket
 import sys
+import time
 from pathlib import Path
 
 DEFAULT_CONFIG = "~/.config/codex-multi-auth/vm-sync.json"
@@ -35,13 +38,91 @@ def load_config():
     flag = data.get("pause_flag")
     if not isinstance(flag, str) or not flag.strip():
         flag = DEFAULT_PAUSE_FLAG
+    wol_mac = win.get("wol_mac")
+    if not isinstance(wol_mac, str) or not wol_mac.strip():
+        wol_mac = None
+    try:
+        wol_wait = int(win.get("wol_wait_sec") or 240)
+    except (TypeError, ValueError):
+        wol_wait = 240
     return {
         "host": win["host"].strip(),
         "port": int(win.get("port") or 22),
         "user": win["user"].strip(),
         "key": str(Path(win["key"]).expanduser()),
         "pause_flag": flag.strip(),
+        "wol_mac": wol_mac,
+        "wol_wait_sec": max(30, wol_wait),
+        "config_path": str(path),
     }
+
+
+def tcp_reachable(host, port, timeout=2.0):
+    """Быстрая проверка: открыт ли TCP-порт на втором ПК."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def send_wol(mac, host_ip):
+    """Отправляет magic packet на широковещательные адреса подсети."""
+    cleaned = mac.replace(":", "").replace("-", "").replace(".", "").strip()
+    try:
+        mac_bytes = bytes.fromhex(cleaned)
+    except ValueError as e:
+        raise RuntimeError(f"некорректный MAC-адрес '{mac}'") from e
+    if len(mac_bytes) != 6:
+        raise RuntimeError(f"некорректный MAC-адрес '{mac}'")
+    packet = b"\xff" * 6 + mac_bytes * 16
+    addrs = ["255.255.255.255"]
+    parts = str(host_ip).split(".")
+    if len(parts) == 4:
+        addrs.append(".".join(parts[:3]) + ".255")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+        for _ in range(3):
+            for addr in addrs:
+                for port in (9, 7):
+                    try:
+                        sock.sendto(packet, (addr, port))
+                    except OSError:
+                        pass
+            time.sleep(0.3)
+    finally:
+        sock.close()
+
+
+def ensure_pc_on(cfg):
+    """Если второй ПК выключен — разбудить его и дождаться, пока он ответит."""
+    if tcp_reachable(cfg["host"], cfg["port"], timeout=2):
+        return
+    mac = cfg.get("wol_mac")
+    if not mac:
+        raise RuntimeError(
+            "второй ПК выключен, а MAC для Wake-on-LAN не настроен "
+            f"(добавьте windows.wol_mac в {cfg['config_path']})"
+        )
+    print(f"Второй ПК выключен — отправляю Wake-on-LAN ({mac})…", flush=True)
+    send_wol(mac, cfg["host"])
+    deadline = time.time() + cfg["wol_wait_sec"]
+    started = time.time()
+    last_report = 0
+    while time.time() < deadline:
+        time.sleep(5)
+        if tcp_reachable(cfg["host"], cfg["port"], timeout=3):
+            print(f"Второй ПК включился за {int(time.time() - started)} с", flush=True)
+            return
+        elapsed = int(time.time() - started)
+        if elapsed - last_report >= 20:
+            last_report = elapsed
+            print(f"Жду включения второго ПК… прошло {elapsed} с", flush=True)
+    raise RuntimeError(
+        f"второй ПК не включился за {cfg['wol_wait_sec']} с — "
+        "проверьте, что Wake-on-LAN разрешён в BIOS второго ПК"
+    )
 
 
 def win_quote(value):
@@ -78,11 +159,13 @@ def run_windows_ps(cfg, ps, timeout=25):
 
 
 def status(cfg):
+    if not tcp_reachable(cfg["host"], cfg["port"], timeout=2):
+        return {"paused": None, "pc_online": False}
     ps = (f"$flag={win_quote(cfg['pause_flag'])}\n"
           "Write-Output ('PAUSED=' + $(if (Test-Path $flag) { '1' } else { '0' }))")
     out = run_windows_ps(cfg, ps)
     paused = any(line.strip() == "PAUSED=1" for line in out.splitlines())
-    return {"paused": paused}
+    return {"paused": paused, "pc_online": True}
 
 
 def set_paused(cfg, paused):
@@ -118,6 +201,7 @@ def main(argv=None):
             set_paused(cfg, True)
             print("VM pause requested")
         else:
+            ensure_pc_on(cfg)
             set_paused(cfg, False)
             print("VM resume requested")
         return 0
